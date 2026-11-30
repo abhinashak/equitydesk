@@ -67,8 +67,8 @@ elif page == "algo_momentum":
     page_algo_momentum.render()
 elif page == "algo_fasta":
     from algo.fasta.fasta_ui import render; render()
-elif page == "entry_exit":
-    from ui.algos.entry_exit_timing import render; render()
+elif page == "morning_entry":
+    from ui.algos.buy_timing_ui import  render; render()
 elif page == "quality_gates":
     one_ticker_gates.render()
 elif page == "ticker_deepdive":

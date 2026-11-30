@@ -12,7 +12,8 @@
   "market_caps": [
     "midcap150",
     "nifty50",
-    "smallcap250"
+    "smallcap250",
+    "handpicked"
   ],
   "min_market_cap_amt": null,
   "min_fii_hold_pct": null,
@@ -48,5 +49,6 @@
   "compound_weekly_capital": true,
   "advance_days": 0,
   "exit_day_mult": 0.9999,
-  "idle_interest_rate": 0.065
+  "idle_interest_rate": 0.065,
+  "cutoff_date": "2026-11-29"
 }

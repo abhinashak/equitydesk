@@ -27,7 +27,7 @@ NAV: dict[str, dict[str, str]] = {
         "🧬 Genetic Algorithm":      "algo_ga",
         "⚡ Momentum Rules":          "algo_momentum",
         "🔮 FAST AI":                "algo_fasta",
-        "🕐 EntryExit":              "entry_exit",
+        "🕐 Morning Entry":              "morning_entry",
     },
     "DATA": {
         "📈 Market Data":            "data_market",
