@@ -1,6 +1,7 @@
-.read /Users/abinashakarana/projects/finance/equitydesk/sqls/init_raw.sql
-.read /Users/abinashakarana/projects/finance/equitydesk/sqls/init.sql
-.read /Users/abinashakarana/projects/finance/equitydesk/sqls/quality_gates.sql
-.read /Users/abinashakarana/projects/finance/equitydesk/sqls/dcf.sql
-.read /Users/abinashakarana/projects/finance/equitydesk/sqls/algo_momentum.sql
-.read /Users/abinashakarana/projects/finance/equitydesk/sqls/buy_candidates.sql
+.read sqls/init_raw.sql
+.read sqls/init.sql
+.read sqls/quality_gates.sql
+.read sqls/dcf.sql
+.read sqls/algo_momentum.sql
+.read sqls/buy_candidates.sql
+.read sqls/candle.sql

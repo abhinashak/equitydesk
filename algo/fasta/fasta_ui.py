@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import streamlit as st
+import utils
 
 from .capital_allocation import (
     _NO_TRADES, _track_record, _week_no, _normalize_market_cap, _apply_market_cap_ticker_caps, allocate_capital, allocate_picks,
@@ -26,11 +27,12 @@ from utils.file_utils import load_json_dict, save_json_atomic
 from utils.yahoo_rss_news import show_news
 from algo.fasta import fasta_sql as _FASTA_SQL
 from algo.fasta import fasta_css
+from algo.fasta.fasta_parameters import FastaParameters, Params
+from algo.fasta.gtt_stop_loss import GTTStopLoss
 
 # ==========================================
 # STATIC CONFIGURATION (paths)
 # ==========================================
-OUTPUT_FILE = "outputs/fasta/fasta.txt"
 CACHE_DIR = Path("outputs/fasta")
 SETTINGS_FILE = CACHE_DIR / "fasta_settings.json"  # remembered UI settings (not touched by "Clear cached data")
 RESULT_KEY = "fasta_result_v2"  # v2: result layout changed with multi-strategy (ignores stale sessions)
@@ -46,193 +48,16 @@ _W = {"width": "stretch"} if _ver >= (1, 49) else {"use_container_width": True}
 # ==========================================
 # PARAMETERS
 # ==========================================
-@dataclass(frozen=True)
-class Params:
-    # Data window
-    start_date: str = "2017-04-01"
-    cutoff_date: str = ""
-    restrict_tickers: tuple = ()      # bare upper-case symbols; empty = analyse the whole market universe
-    exclude_tickers: tuple = ()       # bare upper-case symbols never traded or picked (applied after restrict_tickers)
-
-    # Universe inclusion filters (AND-ed; read from the `tickers` table). Unset = no filtering on that field.
-    market_caps: tuple = ()           # selected `market_cap` buckets; empty = ALL (no filter, NULL rows included)
-    min_market_cap_amt: float | None = None   # keep only market_cap_amt > this
-    min_fii_hold_pct: float | None = None     # keep only fii_hold_pct > this
-    min_public_hold_pct: float | None = None  # keep only public_hold_pct > this
-
-    # Strategy rules & filters
-    confidence_cutoff: float = 72.0
-    entry_stoploss_gtt_multiplier: float = 0.98  # Entry stoploss GTT multiplier on buy_price (e.g. 0.98 = -2.00%)
-    exit_day_mult: float = 0.99                  # Exit-day stoploss multiplier on the exit day's open; 0.0 = disabled
-    stop_loss_pct: float = -2.00                 # Derived/synced base stop-loss % from entry_stoploss_gtt_multiplier
-    gap_aware_stop: bool = True       # a stock that OPENS below the stop exits at that open, not at the stop
-    portfolio_halt_pct: float = -4.0
-    min_history: int = 10
-    decay_factor: float = 0.98
-    equal_weight_basket: bool = False # False = follow strategy/pick allocation; True = split equally across unique tickers
-    compound_weekly_capital: bool = True  # True = rebase next week's capital on both weekly net profit and loss
-    advance_days: int = 0              # 0, 1, 2, or 3 days to advance anchor/cutoff date
-
-    # Strategies & capital split (keys from the STRATEGIES registry)
-    strategies: tuple = ("trend_shift_off", "trend_shift_on")
-    allocation_decay: float = 0.97     # per-week decay applied to a strategy's past trades when scoring its win ratio
-    win_ratio_prior: float = 5.0       # pseudo-trades at a 50% win ratio; keeps a strategy's first trades from swinging the split
-    market_cap_allocation_pct: dict = field(default_factory=dict)
-
-    # Transaction cost model (Indian cash equity delivery) - verify against your broker/exchange
-    weekly_capital: float = 1000000.0  # total capital pool per trading week, split across selected stocks
-    brokerage_rate: float = 0.0
-    brokerage_cap: float = 0.0         # per order; 0 = no cap
-    stt_buy_rate: float = 0.001        # 0.10%
-    stt_sell_rate: float = 0.001       # 0.10%
-    exchange_txn_rate: float = 0.0000325
-    sebi_turnover_rate: float = 0.000001
-    stamp_duty_buy_rate: float = 0.00015
-    gst_rate: float = 0.18
-    dp_charge_per_sell: float = 18.80
-    idle_interest_rate: float = 0.065  # annual rate, simple /365 daily: idle cash Mon-Fri, whole capital Sat-Sun
 
 def _fasta_sql():
     return _FASTA_SQL
 
 # ==========================================
-# STOP-LOSS LOGIC
+# STOP-CHECKER DATA ADAPTER
 # ==========================================
-def entry_stop_pct_from_mult(entry_mult, fallback_pct=-2.0):
-    """Convert an entry GTT multiplier (e.g. 0.98) to percentage offset (e.g. -2.0)."""
-    try:
-        m = float(entry_mult)
-        if np.isfinite(m) and m > 0.0:
-            return round((m - 1.0) * 100.0, 4)
-    except (TypeError, ValueError):
-        pass
-    return float(fallback_pct)
-
-
-def gtt_register(buy_price, stop_loss_pct=None, entry_stoploss_gtt_multiplier=None):
-    """Register a GTT stop price from the executed buy price."""
-    buy_price = float(buy_price)
-    if not np.isfinite(buy_price) or buy_price <= 0:
-        raise ValueError("GTT registration requires a positive finite buy price.")
-    if entry_stoploss_gtt_multiplier is not None:
-        m = float(entry_stoploss_gtt_multiplier)
-        if np.isfinite(m) and m > 0.0:
-            return buy_price * m
-    pct = -2.0 if stop_loss_pct is None else float(stop_loss_pct)
-    return buy_price * (1.0 + pct / 100.0)
-
-
-def gtt_trigger(stop_price, day_low):
-    """Daily GTT trigger: signal when the day's low reaches or crosses the stop."""
-    return bool(
-        np.isfinite(day_low)
-        and np.isfinite(stop_price)
-        and float(day_low) <= float(stop_price)
-    )
-
-
-def _lookup_daily_stop(daily_stops, ticker):
-    if not daily_stops:
-        return None
-    if ticker in daily_stops:
-        return daily_stops[ticker]
-    bare = _bare(str(ticker)).upper()
-    return daily_stops.get(bare)
-
-
-def gtt_daily_exit(
-        daily_stops, ticker, entry_date, end_date, stop_price, gap_aware=True,
-        debug_log=None, buy_price=None, entry_stoploss_gtt_multiplier=0.98,
-        exit_day_mult=0.99,
-):
-    """Return (fill_price, reason, fill_date) for the first daily GTT trigger.
-
-    Order of stoploss GTT multipliers (0.0 disables a day-of-week ratchet):
-    1. Entry stoploss GTT multiplier (`entry_stoploss_gtt_multiplier`, default 0.98):
-       sets base stop `buy_price * entry_stoploss_gtt_multiplier` (falling back to
-       `stop_price` if `buy_price` is not provided).
-    2. Exit-day stoploss multiplier (`exit_day_mult`, default 0.99, 0.0 = off):
-       on the exit day (hardcoded to Friday, weekday 4), candidate is
-       `max(base_stop, day_open * exit_day_mult)`.
-    """
-    rec = _lookup_daily_stop(daily_stops, ticker)
-    if rec is None:
-        return None
-
-    dates, opens, lows = rec
-    if len(dates) == 0:
-        return None
-
-    entry_day = pd.Timestamp(entry_date).normalize()
-    end_day = pd.Timestamp(end_date).normalize()
-    entry_mult = float(entry_stoploss_gtt_multiplier) if entry_stoploss_gtt_multiplier is not None else 0.0
-    exit_day_mult = float(exit_day_mult) if exit_day_mult is not None else 0.0
-
-    order = np.argsort(dates, kind="stable")
-    dates, opens, lows = dates[order], opens[order], lows[order]
-
-    start_idx = np.searchsorted(dates, entry_day.to_datetime64(), side="left")
-    end_idx = np.searchsorted(dates, end_day.to_datetime64(), side="right")
-    original_stop = float(stop_price)
-    if buy_price is not None and np.isfinite(buy_price) and float(buy_price) > 0 and np.isfinite(entry_mult) and entry_mult > 0.0:
-        base_stop = float(buy_price) * entry_mult
-    else:
-        base_stop = original_stop
-    active_stop = max(original_stop, base_stop) if (np.isfinite(original_stop) and np.isfinite(base_stop)) else base_stop
-    ratcheted_on = None
-    for idx in range(start_idx, end_idx):
-        trigger_date = pd.Timestamp(dates[idx]).normalize()
-        day_open = opens[idx]
-        # 3. Exit-day stoploss multiplier: exit day is hardcoded to Friday (weekday 4)
-        if np.isfinite(exit_day_mult) and exit_day_mult > 0.0 and trigger_date.weekday() == 4:
-            if np.isfinite(day_open) and day_open > 0:
-                exit_day_candidate = max(base_stop, float(day_open) * exit_day_mult)
-                prev_stop = active_stop
-                active_stop = max(active_stop, exit_day_candidate)
-                if active_stop > prev_stop:
-                    ratcheted_on = trigger_date
-                if debug_log is not None:
-                    debug_log(
-                        f"[GTT-EXITDAY] {ticker} entry={entry_day.date()} exit_day={trigger_date.date()} "
-                        f"base_stop={base_stop:.2f} prev_stop={prev_stop:.2f} exit_day_open={float(day_open):.2f} "
-                        f"exit_day_mult={exit_day_mult:.5f} cand={exit_day_candidate:.2f} -> active_stop={active_stop:.2f} low={float(lows[idx]):.2f}"
-                    )
-
-        if not gtt_trigger(active_stop, lows[idx]):
-            continue
-
-        is_gap = bool(
-            gap_aware
-            and trigger_date > entry_day
-            and np.isfinite(opens[idx])
-            and opens[idx] <= active_stop
-        )
-        if is_gap:
-            reason = "STOP_OPENGAP"
-            fill_price = float(opens[idx])
-        elif trigger_date == entry_day:
-            reason = "STOPLOSS_ENTRYDAY"
-            fill_price = float(active_stop)
-        elif trigger_date == end_day:
-            reason = "STOPLOSS_EXITDAY"
-            fill_price = float(active_stop)
-        else:
-            reason = "STOPLOSS_MIDWEK"
-            fill_price = float(active_stop)
-        if debug_log is not None:
-            debug_log(
-                f"[GTT-FIRE] {ticker} entry={entry_day.date()} fire={trigger_date.date()} "
-                f"exit_day_reset={ratcheted_on.date() if ratcheted_on else None} "
-                f"orig_stop={original_stop:.2f} final_stop={active_stop:.2f} "
-                f"low={float(lows[idx]):.2f} fill={fill_price:.2f} reason={reason}"
-            )
-        return fill_price, reason, trigger_date
-    return None
-
-
 def stop_check(con, ticker, week_start, buy_price, stop_loss_pct=-2.0,
                entry_stoploss_gtt_multiplier=0.98, exit_day_mult=0.99):
-    """Daily open/low of one ticker-week and what the stop logic does with it (was `explain_stop`)."""
+    """Load one ticker-week from FASTA SQL, then delegate stop logic to GTTStopLoss."""
     week_start = pd.Timestamp(week_start).normalize()
     daily = _FASTA_SQL.load_stop_check_data(con, ticker, week_start)
     if daily.empty:
@@ -246,13 +71,13 @@ def stop_check(con, ticker, week_start, buy_price, stop_loss_pct=-2.0,
         first = daily.iloc[0]
         ohlc = [first[c] for c in ('open', 'high', 'low', 'close') if c in daily.columns]
         entry = float(np.nanmean(ohlc))  # day average of the entry day
-    eff_pct = entry_stop_pct_from_mult(entry_stoploss_gtt_multiplier, stop_loss_pct)
-    stop_px = entry * (1.0 + eff_pct / 100.0)
+    eff_pct = GTTStopLoss.entry_stop_pct_from_mult(entry_stoploss_gtt_multiplier, stop_loss_pct)
+    stop_px = GTTStopLoss.gtt_register(entry, eff_pct, entry_stoploss_gtt_multiplier)
     daily['low <= stop'] = daily['low'] <= stop_px
     daily['open <= stop'] = daily['open'] <= stop_px
     rec = {ticker: (pd.to_datetime(daily['date']).values.astype('datetime64[ns]'),
                     daily['open'].to_numpy(float), daily['low'].to_numpy(float))}
-    fill = gtt_daily_exit(
+    fill = GTTStopLoss.gtt_daily_exit(
         rec, ticker, pd.Timestamp(daily['date'].iloc[0]),
         pd.Timestamp(daily['date'].iloc[-1]), stop_px,
         gap_aware=True,
@@ -570,13 +395,13 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
         if eff_anchor > cutoff_day:
             cutoff_day = eff_anchor
     cutoff_week_start = cutoff_day.to_period('W-SUN').start_time.normalize()
-    latest_friday = latest_week + pd.Timedelta(days=4)
+    latest_thursday = latest_week + pd.Timedelta(days=3)
     if latest_week < cutoff_week_start:
         latest_week_complete = True
     else:
         latest_week_complete = bool(
-            (pd.notna(latest_data_date) and latest_data_date >= latest_friday)
-            or cutoff_day > latest_friday
+            (pd.notna(latest_data_date) and latest_data_date >= latest_thursday)
+            or cutoff_day > latest_thursday
         )
 
     completed_weeks = set(pd.Timestamp(w).normalize() for w in all_weeks[:-1])
@@ -671,12 +496,12 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
             buy_date = pd.Timestamp(tdict['first_dates'][i])
             is_carry_trade = False
             effective_entry_mult = 0.98 if is_carry_trade else p.entry_stoploss_gtt_multiplier
-            effective_stop_pct = entry_stop_pct_from_mult(effective_entry_mult, p.stop_loss_pct)
-            stop_price = gtt_register(buy_price, effective_stop_pct, effective_entry_mult)
+            effective_stop_pct = GTTStopLoss.entry_stop_pct_from_mult(effective_entry_mult, p.stop_loss_pct)
+            stop_price = GTTStopLoss.gtt_register(buy_price, effective_stop_pct, effective_entry_mult)
             week_last_day = pd.Timestamp(tdict['last_dates'][i]).normalize()
             holding_end = week_last_day
-            has_stop_rec = _lookup_daily_stop(daily_stops, ticker) is not None
-            gtt_fill = gtt_daily_exit(
+            has_stop_rec = GTTStopLoss._lookup_daily_stop(daily_stops, ticker) is not None
+            gtt_fill = GTTStopLoss.gtt_daily_exit(
                 daily_stops, ticker, buy_date, holding_end, stop_price,
                 gap_aware=p.gap_aware_stop,
                 debug_log=log,
@@ -693,7 +518,7 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
             elif daily_stops is None or not has_stop_rec:
                 # Compatibility fallback when daily OHLC is unavailable for this ticker.
                 week_low = float(tdict['lows'][i]) if np.isfinite(tdict['lows'][i]) else np.nan
-                if gtt_trigger(stop_price, week_low):
+                if GTTStopLoss.gtt_trigger(stop_price, week_low):
                     sell_price = stop_price
                     sell_date = week_last_day
                     pnl_pct = round(((sell_price - buy_price) / buy_price) * 100.0, 2)
@@ -1110,74 +935,7 @@ def analyze(p: Params, progress=None, log=lambda m: None):
             "worst_quarter": (str(worst_q), float(quarter_pct.loc[worst_q]), float(quarter_net.loc[worst_q])),
         }
 
-    res["text_report"] = build_text_report(res, p)
-    try:
-        out = Path(OUTPUT_FILE)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(res["text_report"])
-        log(f"[Details saved to {OUTPUT_FILE}]")
-    except Exception as exc:
-        log(f"[Could not write {OUTPUT_FILE}: {exc}]")
     return res
-
-
-def build_text_report(res, p: Params):
-    """Plain-text report, same layout the command line tool wrote to fasta.txt."""
-    L = ["=" * 115,
-         f"  WEEKLY ROTATION TRADING LOG (Weekly ₹{p.weekly_capital:,.0f} Capital Pool, Point-in-Time N-Gram + Prior-Week Liquidity Features)",
-         "=" * 115]
-    trades, weekly, k = res["trades"], res["weekly"], res["kpis"]
-    if k:
-        w_pct = dict(zip(weekly['week_period'], weekly['portfolio_ret']))
-        w_nif = dict(zip(weekly['week_period'], weekly['nifty_ret']))
-        for week, g in trades.groupby('week_period'):
-            L.append(f"\n--- Week: {week} ---")
-            L.append(g.drop(columns=_DROP_FOR_DISPLAY).to_string(index=False))
-            L.append(f"  -> **End of Week Summary**: Portfolio Average PnL = {w_pct.get(week, 0.0):+.2f}% "
-                     f"| Nifty 50 Return = {w_nif.get(week, 0.0):+.2f}%")
-            L.append("_" * 105)
-
-        L += ["\n" + "=" * 115, "  QUARTERLY PERFORMANCE SUMMARY (Portfolio vs Nifty 50)", "=" * 115]
-        for r in res["quarterly"].itertuples():
-            L.append(f"Quarter {r.Quarter} | Portfolio PnL: {r._2:+.2f}% | Nifty 50 Return: {r._3:+.2f}%")
-        L += ["\n" + "=" * 115, "  YEARLY PERFORMANCE SUMMARY (Portfolio vs Nifty 50)", "=" * 115]
-        for r in res["yearly"].itertuples():
-            L.append(f"Year {r.Year}    | Portfolio PnL: {r._2:+.2f}% | Nifty 50 Return: {r._3:+.2f}%")
-
-        gw, lw = k["max_gain_week"], k["max_loss_week"]
-        bq, wq = k["best_quarter"], k["worst_quarter"]
-        L.append(f"""
-=========================================================================
-  OVERALL CUMULATIVE REALISED PnL ACROSS ALL WEEKS : {k['overall_pnl_pct']:+.2f}%
-  AVERAGE PnL PER COMPLETED TRADE                : {k['avg_pnl_per_trade_pct']:+.2f}%
-  TOTAL COMPLETED TRADES EXECUTED                : {k['total_trades']}
-  TOTAL TRANSACTION COSTS (₹)                    : {k['total_costs']:,.2f}
-  TOTAL GROSS ABSOLUTE PnL (₹)                   : {k['gross_abs']:+,.2f}
-  TOTAL NET ABSOLUTE PnL (₹)                     : {k['net_abs']:+,.2f}
-  AVERAGE NET ABSOLUTE PnL / TRADE (₹)           : {k['avg_net_abs_per_trade']:+,.2f}
-  TOTAL CAPITAL DEPLOYED ACROSS TRADES (₹)       : {k['capital_deployed']:,.2f}
-  NET RETURN ON TOTAL CAPITAL TRADED             : {k['net_return_on_capital_pct']:+.2f}%
-  AVERAGE NET PnL PER TRADE                      : {k['avg_net_pnl_pct']:+.2f}%
-  MAXIMUM GAIN WEEK                              : {gw[0]} | {gw[1]:+.2f}% | ₹{gw[2]:+,.0f}
-  MAXIMUM LOSS WEEK                              : {lw[0]} | {lw[1]:+.2f}% | ₹{lw[2]:+,.0f}
-  BEST QUARTER                                   : {bq[0]} | {bq[1]:+.2f}% | ₹{bq[2]:+,.0f}
-  WORST QUARTER                                  : {wq[0]} | {wq[1]:+.2f}% | ₹{wq[2]:+,.0f}
-
-=========================================================================
-""")
-        L += ["=" * 115, "  STRATEGY BREAKDOWN (capital split by recency-weighted win ratio)", "=" * 115,
-              res["strategy_stats"].round(2).to_string(index=False), ""]
-    else:
-        L.append("No completed transactions generated with current rules.")
-
-    L += ["\n" + "=" * 75 + "\n  " + res["picks_title"] + "\n" + "=" * 75]
-    picks = res["picks"]
-    L.append(picks.to_string(index=False) if not picks.empty
-             else "No active buy picks for the current week matching criteria.")
-    L.append("=" * 75)
-    if not picks.empty:
-        L.extend(picks['ticker'].drop_duplicates().tolist())
-    return "\n".join(L)
 
 
 # ==========================================
@@ -1210,7 +968,7 @@ def _portfolio_symbols():
 
 def _effective_today(raw_today: date | None = None, advance_days: int = 0) -> date:
     """Return `raw_today` (defaulting to `date.today()`), optionally advanced by 0..3 days."""
-    d = raw_today or date.today()
+    d = raw_today or utils.ProgramClock.today()
     days = int(advance_days or 0)
     if days <= 0:
         return d
@@ -1218,273 +976,6 @@ def _effective_today(raw_today: date | None = None, advance_days: int = 0) -> da
 
 
 NO_CUTOFF = date(1970, 1, 1)  # cutoff date value meaning "cleared / not used"
-
-
-def _parameter_form():
-    saved = _load_settings()
-    adv_saved = int(saved.get("advance_days", 0) or 0)
-    eff_today = _effective_today(date.today(), advance_days=adv_saved)
-    D = Params(cutoff_date=eff_today.isoformat(), advance_days=adv_saved)
-    cap_opts = load_market_cap_options()
-
-    # A Revert click is handled at the start of the next rerun, before any
-    # widgets are instantiated. The dynamic form key recreates form widgets
-    # from the persisted values instead of retaining their unsaved state.
-    if st.session_state.pop("fasta_revert_pending", False):
-        saved = _load_settings()
-        st.session_state["fasta_market_caps"] = [x for x in saved.get("market_caps", []) if x in cap_opts]
-        st.session_state["fasta_amt_on"] = saved.get("min_market_cap_amt") is not None
-        st.session_state["fasta_amt_val"] = float(saved.get("min_market_cap_amt", 10000.0) or 10000.0)
-        st.session_state["fasta_fii_on"] = saved.get("min_fii_hold_pct") is not None
-        st.session_state["fasta_fii_val"] = float(saved.get("min_fii_hold_pct", 5.0) if saved.get("min_fii_hold_pct") is not None else 5.0)
-        st.session_state["fasta_pub_on"] = saved.get("min_public_hold_pct") is not None
-        st.session_state["fasta_pub_val"] = float(saved.get("min_public_hold_pct", 10.0) if saved.get("min_public_hold_pct") is not None else 10.0)
-        st.session_state["fasta_form_nonce"] = int(st.session_state.get("fasta_form_nonce", 0)) + 1
-        st.session_state["fasta_revert_notice"] = True
-
-    form_nonce = int(st.session_state.get("fasta_form_nonce", 0))
-
-    def setting(name, default):
-        return saved.get(name, default)
-
-    def saved_date(name, default, blank_as=None):
-        value = setting(name, default.isoformat())
-        if blank_as is not None and (value is None or str(value).strip() == ""):
-            return blank_as
-        try:
-            return date.fromisoformat(str(value))
-        except (TypeError, ValueError):
-            return default
-
-    open_it = RESULT_KEY not in st.session_state
-    with st.expander("⚙️ Parameters", expanded=open_it):
-        st.markdown("**Universe filters** (all conditions are AND-ed)")
-        caps_sel = st.multiselect(
-            "Market cap", cap_opts,
-            default=[x for x in setting("market_caps", []) if x in cap_opts],
-            disabled=not cap_opts, key="fasta_market_caps",
-            placeholder="ALL (no filter)",
-            help="Distinct market_cap values from the tickers table. Leave empty for ALL "
-                 "(includes stocks with no market cap data). Selecting any excludes unclassified stocks.")
-        f1, f2, f3 = st.columns(3)
-        amt_saved = setting("min_market_cap_amt", None)
-        fii_saved = setting("min_fii_hold_pct", None)
-        pub_saved = setting("min_public_hold_pct", None)
-        amt_on = f1.checkbox("Market cap amount >", amt_saved is not None, key="fasta_amt_on")
-        amt_val = f1.number_input("market_cap_amt", 0.0, 1e9,
-                                  float(amt_saved if amt_saved is not None else 10000.0), 500.0,
-                                  disabled=not amt_on, label_visibility="collapsed", key="fasta_amt_val")
-        fii_on = f2.checkbox("FII holding % >", fii_saved is not None, key="fasta_fii_on")
-        fii_val = f2.number_input("fii_hold_pct", 0.0, 100.0,
-                                  float(fii_saved if fii_saved is not None else 5.0), 0.5,
-                                  disabled=not fii_on, label_visibility="collapsed", key="fasta_fii_val")
-        pub_on = f3.checkbox("Public holding % >", pub_saved is not None, key="fasta_pub_on")
-        pub_val = f3.number_input("public_hold_pct", 0.0, 100.0,
-                                  float(pub_saved if pub_saved is not None else 10.0), 0.5,
-                                  disabled=not pub_on, label_visibility="collapsed", key="fasta_pub_val")
-        uf = Params(market_caps=tuple(caps_sel),
-                    min_market_cap_amt=float(amt_val) if amt_on else None,
-                    min_fii_hold_pct=float(fii_val) if fii_on else None,
-                    min_public_hold_pct=float(pub_val) if pub_on else None)
-        n_in, n_all = universe_counts(uf)
-        if n_all is None:
-            st.caption("Could not read the tickers table, so the stock count is unavailable.")
-        elif n_in == 0:
-            st.warning(f"0 of {n_all:,} stocks match these filters. Relax them before running.")
-        elif n_in == n_all:
-            st.success(f"All {n_all:,} stocks are included (no filter narrows the universe).")
-        else:
-            st.success(f"{n_in:,} of {n_all:,} stocks are included.")
-        st.caption("Tick a box to apply that filter. A stock with no data in a ticked field is excluded. "
-                   "Counts come from the tickers table; stocks without enough price history are dropped at run time.")
-
-        with st.form(f"fasta_params_{form_nonce}"):
-            t_strat, t_data, t_cost = st.tabs(["Strategy", "Data window", "Transaction costs"])
-            with t_strat:
-                c1, c2, c3 = st.columns(3)
-                conf = c1.number_input("Confidence cutoff (%)", 0.0, 100.0,
-                                       float(setting("confidence_cutoff", D.confidence_cutoff)), 1.0)
-                halt = c2.number_input("Portfolio halt (%)", -50.0, 0.0,
-                                       float(setting("portfolio_halt_pct", D.portfolio_halt_pct)), 0.5)
-                min_hist = c3.number_input("Min history (weeks)", 5, 200,
-                                           int(setting("min_history", D.min_history)), 1)
-                decay = c1.number_input("Recency decay factor", 0.5, 1.0,
-                                        float(setting("decay_factor", D.decay_factor)), 0.01)
-                entry_mult_default = float(setting("entry_stoploss_gtt_multiplier", D.entry_stoploss_gtt_multiplier))
-                entry_mult = c2.number_input(
-                    "Entry stoploss multiplier", 0.0, 1.10,
-                    entry_mult_default, 0.005,
-                    format="%.5f",
-                    help="Base stop multiplier applied to buy_price (e.g. 0.98 sets a 2% stop below entry).")
-                exit_day_mult = c3.number_input(
-                    "Exitday stoploss multiplier (0 = off)", 0.0, 1.10,
-                    float(setting("exit_day_mult", setting("friday_stop_loss", D.exit_day_mult))), 0.005,
-                    format="%.5f",
-                    help="Exit-day stop candidate: max(entry_stop, day_open * exit_day_mult). Set to 0.0 to disable.")
-                stop = entry_stop_pct_from_mult(entry_mult, float(setting("stop_loss_pct", D.stop_loss_pct)))
-                gap = c1.checkbox("Gap-aware stop fills", bool(setting("gap_aware_stop", D.gap_aware_stop)),
-                                  help="A stock that opens below the stop price exits at that open, not at the stop.")
-                eq_basket = st.checkbox(
-                    "Equal-weight order basket across unique tickers",
-                    value=bool(setting("equal_weight_basket", D.equal_weight_basket)),
-                    help="When unchecked, the order basket sums each ticker's strategy-weighted allocation from the "
-                         "picks table. When checked, capital is split equally across unique tickers.")
-                strategies = st.multiselect(
-                    "Strategies", list(STRATEGIES),
-                    default=[k for k in setting("strategies", list(D.strategies)) if k in STRATEGIES],
-                    format_func=lambda k: STRATEGIES[k].label,
-                    help="\\n".join(f"- **{s.label}**: {s.description}" for s in STRATEGIES.values()))
-                c1, c2 = st.columns(2)
-                alloc_decay = c1.number_input(
-                    "Win-ratio recency decay (per week)", 0.5, 1.0,
-                    float(setting("allocation_decay", D.allocation_decay)), 0.01,
-                    help="A strategy's trade n weeks old counts decay^n when scoring its win ratio. Lower = reacts faster.")
-                win_prior = c2.number_input(
-                    "Win-ratio prior (pseudo-trades)", 0.0, 100.0,
-                    float(setting("win_ratio_prior", D.win_ratio_prior)), 1.0,
-                    help="Pseudo-trades at a 50% win ratio. Keeps the split near even until a strategy has a record.")
-                st.caption("Maximum allocation per ticker for each market_cap value currently present in the tickers table. "
-                           "These controls are generated from the database values, so new or renamed values appear "
-                           "automatically. New/unconfigured categories default to 5%. Excess is redistributed to "
-                           "other eligible tickers; any amount that cannot be placed remains as cash. "
-                           "Set a value to 0% for no cap on that category.")
-                st.warning("Disclaimer: Point-in-time market segmentation will have look-ahead bias in historical results.")
-                saved_caps = setting("market_cap_allocation_pct", {})
-                market_cap_allocation_pct = {}
-                if cap_opts:
-                    cap_cols = st.columns(min(3, len(cap_opts)))
-                    for i, market_cap_value in enumerate(cap_opts):
-                        normalized_key = _normalize_market_cap(market_cap_value)
-                        default_pct = float(saved_caps.get(str(market_cap_value), 5.0))
-                        with cap_cols[i % len(cap_cols)]:
-                            market_cap_allocation_pct[str(market_cap_value)] = st.number_input(
-                                f"{market_cap_value} max allocation (%)", 0.0, 100.0,
-                                default_pct, 0.5, key=f"fasta_market_cap_alloc_{normalized_key}_{form_nonce}",
-                            )
-                else:
-                    st.info("No market_cap values found in the tickers table. No segment allocation caps are available.")
-                exclude_text = st.text_area(
-                    "Exclude stocks", value="\\n".join(setting("exclude_tickers", [])), height=110,
-                    key=f"fasta_exclude_text_{form_nonce}", placeholder="One symbol per line or comma-separated, e.g. WELCORP",
-                    help="Never traded or picked, in the back-test and in the picks. .NS / .BO is ignored.")
-
-            with t_data:
-                c1, c2, c3 = st.columns(3)
-                start = c1.date_input("Start date", saved_date("start_date", date(2017, 4, 1)))
-                cutoff = c2.date_input(
-                    "Cutoff date", saved_date("cutoff_date", eff_today, blank_as=NO_CUTOFF),
-                    min_value=NO_CUTOFF,
-                    help="Set to 01/01/1970 to clear the cutoff: the run then uses all data up to the latest available date.")
-                advance_days_ui = c3.selectbox(
-                    "Advance date by (days)",
-                    options=[0, 1, 2, 3],
-                    index=[0, 1, 2, 3].index(adv_saved if adv_saved in (0, 1, 2, 3) else 0),
-                    help="Advance the anchor/cutoff date by 1, 2, or 3 days (0 = no advance) so limited data rolls forward.",
-                )
-                held = _portfolio_symbols()
-                saved_restrict = bool(setting("restrict_to_portfolio", False))
-                restrict = st.checkbox(
-                    "Restrict to portfolio tickers", value=saved_restrict, disabled=not held,
-                    help="Run the back-test and picks only on stocks currently held (live holdings, excluding "
-                         "excluded symbols). Note: the weekly capital pool is then split across fewer stocks.")
-                if held:
-                    st.caption(f"{len(held)} tickers in your holdings.")
-                else:
-                    st.caption("Holdings not loaded - go to Setup and click 'Fetch Holdings' to enable this option.")
-
-            with t_cost:
-                st.caption("Indian cash-equity delivery. Rates are assumptions - verify against your broker/exchange.")
-                c1, c2, c3 = st.columns(3)
-                cap = c1.number_input("Weekly capital pool (₹)", 1000.0, 1e9,
-                                      float(setting("weekly_capital", D.weekly_capital)), 10_000.0)
-                brk = c2.number_input("Brokerage rate", 0.0, 0.05,
-                                      float(setting("brokerage_rate", D.brokerage_rate)), 1e-4, format="%.6f")
-                brk_cap = c3.number_input("Brokerage cap per order (₹, 0 = none)", 0.0, 1e5,
-                                          float(setting("brokerage_cap", D.brokerage_cap)), 10.0)
-                stt_b = c1.number_input("STT buy rate", 0.0, 0.01,
-                                        float(setting("stt_buy_rate", D.stt_buy_rate)), 1e-4, format="%.6f")
-                stt_s = c2.number_input("STT sell rate", 0.0, 0.01,
-                                        float(setting("stt_sell_rate", D.stt_sell_rate)), 1e-4, format="%.6f")
-                exch = c3.number_input("Exchange txn rate", 0.0, 0.01,
-                                       float(setting("exchange_txn_rate", D.exchange_txn_rate)), 1e-6, format="%.7f")
-                sebi = c1.number_input("SEBI turnover rate", 0.0, 0.01,
-                                       float(setting("sebi_turnover_rate", D.sebi_turnover_rate)), 1e-6, format="%.7f")
-                stamp = c2.number_input("Stamp duty (buy) rate", 0.0, 0.01,
-                                        float(setting("stamp_duty_buy_rate", D.stamp_duty_buy_rate)), 1e-5, format="%.6f")
-                gst = c3.number_input("GST rate", 0.0, 1.0,
-                                      float(setting("gst_rate", D.gst_rate)), 0.01)
-                dp = c1.number_input("DP charge per sell (₹)", 0.0, 500.0,
-                                     float(setting("dp_charge_per_sell", D.dp_charge_per_sell)), 0.1)
-                idle_rate_pct = c2.number_input(
-                    "Idle capital interest (% p.a.)", 0.0, 30.0,
-                    float(setting("idle_interest_rate", D.idle_interest_rate)) * 100.0, 0.1,
-                    help="Annual rate accrued daily (rate / 365). Mon-Fri: undeployed cash, and sale proceeds "
-                         "from the sell date to Friday. Sat-Sun: the whole week-end capital (incl. profit/loss). "
-                         "Added to weekly PnL and compounded into next week's capital.")
-                compound_wk_cap = st.checkbox(
-                    "Compound weekly capital (rebase on both profit and loss)",
-                    value=bool(setting("compound_weekly_capital", D.compound_weekly_capital)),
-                    help="When enabled, each week's capital base is rebased to prior base capital + prior week net PnL (both gains and losses).")
-
-            # Keep all four actions on one line. Run Analysis retains the app's
-            # primary red styling; the utility actions use Indigo and Emerald.
-            st.markdown(
-                fasta_css.ACTION_BUTTON,
-                unsafe_allow_html=True,
-            )
-            cache_col, revert_col, save_col, run_col = st.columns(4)
-            with cache_col:
-                clear_cache_clicked = st.form_submit_button(
-                    "🧹 Clear Cache", type="secondary", key="fasta_clear_cache", **_W
-                )
-            with revert_col:
-                revert_clicked = st.form_submit_button(
-                    "↩ Revert Settings", type="secondary", key="fasta_revert_settings", **_W
-                )
-            with save_col:
-                save_clicked = st.form_submit_button(
-                    "💾 Save Settings", type="secondary", key="fasta_save_settings", **_W
-                )
-            with run_col:
-                submitted = st.form_submit_button(
-                    "▶ Run Analysis", type="primary", key="fasta_run_analysis", **_W
-                )
-
-    if st.session_state.pop("fasta_revert_notice", False):
-        st.success("Reverted to the last saved FASTA settings.")
-    if revert_clicked:
-        st.session_state["fasta_revert_pending"] = True
-        st.rerun()
-
-    p = Params(
-        start_date=start.isoformat(),
-        cutoff_date="" if cutoff <= NO_CUTOFF else cutoff.isoformat(),
-        restrict_tickers=tuple(held) if (restrict and held) else (),
-        confidence_cutoff=conf, entry_stoploss_gtt_multiplier=entry_mult,
-        exit_day_mult=exit_day_mult, stop_loss_pct=stop, gap_aware_stop=gap,
-        equal_weight_basket=eq_basket, strategies=tuple(strategies),
-        allocation_decay=alloc_decay, win_ratio_prior=win_prior,
-        market_cap_allocation_pct=market_cap_allocation_pct,
-        portfolio_halt_pct=halt, min_history=int(min_hist), decay_factor=decay,
-        exclude_tickers=_parse_symbols(exclude_text),
-        market_caps=tuple(caps_sel),
-        min_market_cap_amt=float(amt_val) if amt_on else None,
-        min_fii_hold_pct=float(fii_val) if fii_on else None,
-        min_public_hold_pct=float(pub_val) if pub_on else None,
-        weekly_capital=cap, brokerage_rate=brk, brokerage_cap=brk_cap,
-        stt_buy_rate=stt_b, stt_sell_rate=stt_s, exchange_txn_rate=exch,
-        sebi_turnover_rate=sebi, stamp_duty_buy_rate=stamp, gst_rate=gst, dp_charge_per_sell=dp, idle_interest_rate=idle_rate_pct / 100.0,
-        compound_weekly_capital=bool(compound_wk_cap),
-        advance_days=int(advance_days_ui))
-
-    if save_clicked:
-        settings_payload = asdict(p)
-        settings_payload["restrict_to_portfolio"] = bool(restrict)
-        if _save_settings(**settings_payload):
-            st.success(f"Settings saved to {SETTINGS_FILE}. You can manually edit this JSON file to reverse or adjust values.")
-        else:
-            st.error(f"Could not save FASTA settings to {SETTINGS_FILE}.")
-    return p, submitted, clear_cache_clicked
 
 
 def _clear_caches():
@@ -1782,7 +1273,7 @@ def _show_stop_checker(default_entry_mult=0.98, default_exit_day_mult=0.99, defa
     with st.form("fasta_stopcheck"):
         c1, c2, c3 = st.columns(3)
         ticker = c1.text_input("Ticker", placeholder="MAXHEALTH.NS")
-        week = c2.date_input("Week start (Monday)", date.today())
+        week = c2.date_input("Week start (Monday)", utils.ProgramClock.today())
         entry = c3.number_input("Entry price (0 = entry-day average)", 0.0, 1e7, 0.0, 0.5)
         c4, c5, c6 = st.columns(3)
         entry_m = c4.number_input("Entry stoploss GTT multiplier", 0.0, 1.10, float(default_entry_mult), 0.005, format="%.5f")
@@ -1793,7 +1284,7 @@ def _show_stop_checker(default_entry_mult=0.98, default_exit_day_mult=0.99, defa
     if not ticker.strip():
         st.warning("Enter a ticker.")
         return
-    stop = entry_stop_pct_from_mult(entry_m, float(default_stop))
+    stop = GTTStopLoss.entry_stop_pct_from_mult(entry_m, float(default_stop))
     try:
         out = stop_check(
             get_connection(), ticker.strip(), week, entry or None, stop,
@@ -1831,7 +1322,7 @@ def render():
     tab_report, tab_stop = st.tabs(["📊 Back-test report", "🛑 Stop-loss checker"])
 
     with tab_report:
-        p, submitted, clear_cache_clicked = _parameter_form()
+        p, submitted, clear_cache_clicked = FastaParameters.render_form()
 
         if clear_cache_clicked:
             n = _clear_caches()
@@ -1883,8 +1374,8 @@ def render():
                 st.warning("No completed transactions generated with current rules.")
                 _show_picks(res)
             else:
-                t_picks, t_perf, t_week, t_trades, t_text = st.tabs(
-                    ["📌 Picks", "📈 Performance", "🗓️ Weekly log", "🧾 All trades", "📄 Text report"])
+                t_picks, t_perf, t_week, t_trades = st.tabs(
+                    ["📌 Picks", "📈 Performance", "🗓️ Weekly log", "🧾 All trades"])
                 with t_picks:
                     _show_picks(res)
                 with t_perf:
@@ -1893,10 +1384,6 @@ def render():
                     _show_weekly(res)
                 with t_trades:
                     _show_trades(res)
-                with t_text:
-                    st.download_button("⬇ Download fasta.txt", res["text_report"].encode(),
-                                       "fasta.txt", "text/plain")
-                    st.text_area("Report", res["text_report"], height=500, label_visibility="collapsed")
 
             if res["log"]:
                 with st.expander("Run log"):

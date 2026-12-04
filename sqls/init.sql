@@ -87,6 +87,21 @@ CREATE OR REPLACE VIEW ticker_prices AS
 SELECT Date, Close, High, Low, Open, Volume, Ticker, split_part(Ticker, '.', 1) AS nse_symbol, year
 FROM "data/ticker/year=*/*.parquet";
 
+CREATE OR REPLACE VIEW ticker_prices_prevday AS
+SELECT
+     *,
+     LAG(Close) OVER (
+         PARTITION BY Ticker
+         ORDER BY Date
+     ) AS prev_day_close,
+     LAG(Volume) OVER (
+         PARTITION BY Ticker
+         ORDER BY Date
+     ) AS prev_day_volume
+ FROM ticker_prices
+ ;
+
+
 CREATE OR REPLACE VIEW ticker_prices_extended AS
 select p.*,industry,sector_group,macro_sector,market_cap
 from ticker_prices p, tickers t  where p.nse_symbol = t.nse_symbol;
