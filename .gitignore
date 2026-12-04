@@ -31,3 +31,4 @@ utils/confcalls.py
 data/cache/
 data/sector/tickers_updated.csv
 **/__init__.py
+data/
