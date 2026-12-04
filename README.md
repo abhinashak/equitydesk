@@ -11,3 +11,6 @@ python -m cli.main config set MOCK_MODE false
 
 # Tests
 pytest tests/
+
+
+streamlit run ui/app.py --server.port 8001
