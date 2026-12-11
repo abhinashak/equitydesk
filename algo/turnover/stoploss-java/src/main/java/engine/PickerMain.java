@@ -211,11 +211,6 @@ public final class PickerMain {
             ret.add(r);
             dd.add(m);
         }
-        List<String> header = new ArrayList<>(List.of("yr"));
-        header.addAll(names);
-        String align = "R".repeat(header.size());
-        Tables.print("YEARLY RETURN %", align, header.toArray(String[]::new), ret);
-        Tables.print("MAX DRAWDOWN % WITHIN YEAR", align, header.toArray(String[]::new), dd);
         for (var r : runs) {
             double peak = cfg.initCapital(), worst = 0;                  // whole period, cash included
             for (double v : r.equity().values()) { peak = Math.max(peak, v); worst = Math.min(worst, v / peak - 1); }
@@ -238,7 +233,12 @@ public final class PickerMain {
              */
             Tables.csv( "TRADES " + last.name(), "LLLRRL",
                     new String[]{"date", "symbol", "side", "qty", "price", "reason"}, rows);
-
         }
+        List<String> header = new ArrayList<>(List.of("yr"));
+        header.addAll(names);
+        String align = "R".repeat(header.size());
+        Tables.print("MAX DRAWDOWN % WITHIN YEAR", align, header.toArray(String[]::new), dd);
+        Tables.print("YEARLY RETURN %", align, header.toArray(String[]::new), ret);
+
     }
 }

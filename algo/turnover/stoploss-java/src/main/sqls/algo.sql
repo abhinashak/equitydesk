@@ -12,7 +12,7 @@ CREATE OR REPLACE TABLE ip_params AS SELECT
   'monthly'              AS rebalance,           --  none | 5days | 15days | monthly | quarterly | semiannual | annual | never
   5.0                  AS cost_bps,            -- per rupee traded
   0.001                AS stt_rate,            --  0.1% STT on EVERY buy and EVERY sell (round trip = 0.2%)
-  1000000.0            AS init_capital,
+  10000000.0            AS init_capital,
   -- ensemble of two top-n rankings (sel_mode = 'turnover' reproduces the original single ranking exactly)
   'ensemble'           AS sel_mode,            -- ensemble | turnover
   0.80                 AS ens_turnover,        -- share of the book that follows the turnover ranking
