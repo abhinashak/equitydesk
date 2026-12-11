@@ -32,3 +32,4 @@ data/cache/
 data/sector/tickers_updated.csv
 **/__init__.py
 data/
+!ui/pages/data/**
