@@ -5,8 +5,7 @@
 from __future__ import annotations
 
 import re
-from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 
@@ -14,12 +13,14 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import utils
-
 from .capital_allocation import (
     _NO_TRADES, _track_record, _week_no, _normalize_market_cap, _apply_market_cap_ticker_caps, allocate_capital, allocate_picks,
     recency_win_ratio, split_capital,
 )
 from .transaction_costs import apply_transaction_costs
+from .shadow_ledger import ShadowLedger
+from .ngram_engine import NGramEngine, STRATEGIES, TickerWeek
+from .capital_compounder import WeeklyCapitalCompounder
 
 # Shared infrastructure: one process-wide DuckDB database and common JSON persistence.
 from utils.db_utils import get_connection, reset_connection
@@ -89,239 +90,6 @@ def stop_check(con, ticker, week_start, buy_price, stop_loss_pct=-2.0,
 
 
 # ==========================================
-# N-GRAM PREDICTION + SIMULATION
-# ==========================================
-def get_recency_ngram_prediction(train_str, n, decay_factor):
-    if len(train_str) >= n:
-        last_n = train_str[-n:]
-        transitions = {}
-        total_weight = 0.0
-        max_idx = len(train_str) - n
-        for i in range(max_idx):
-            if train_str[i:i + n] == last_n:
-                nxt = train_str[i + n]
-                age = max_idx - 1 - i
-                weight = decay_factor ** age
-                transitions[nxt] = transitions.get(nxt, 0.0) + weight
-                total_weight += weight
-        if transitions:
-            best_char, best_weight = max(transitions.items(), key=lambda x: x[1])
-            prob = best_weight / total_weight if total_weight > 0 else 0
-            return best_char, prob
-
-    if n > 1:
-        return get_recency_ngram_prediction(train_str, n - 1, decay_factor)
-
-    counts = {}
-    total_weight = 0.0
-    for i, char in enumerate(train_str):
-        age = len(train_str) - 1 - i
-        weight = decay_factor ** age
-        counts[char] = counts.get(char, 0.0) + weight
-        total_weight += weight
-    if counts:
-        best_char, best_weight = max(counts.items(), key=lambda x: x[1])
-        return best_char, (best_weight / total_weight if total_weight > 0 else 0)
-    return 'P', 0.0
-
-
-# ==========================================
-# STRATEGIES (pluggable "visitors")
-# ==========================================
-@dataclass(frozen=True)
-class TickerWeek:
-    """One ticker in one signal week, as a strategy sees it.
-    `history` contains only completed prior weeks. `volume` is the prior week's average volume."""
-    ticker: str
-    week: pd.Timestamp
-    history: np.ndarray      # bucket chars ('L' / 'P' / ...) of past completed weeks, oldest first
-    volume: float            # previous completed week's average volume
-
-
-@dataclass(frozen=True)
-class Signal:
-    buy: bool
-    confidence: float = 0.0  # in %, used to rank the picks
-
-
-class Strategy(ABC):
-    key: str = ""            # stable id: stored in every trade row and in Params.strategies
-    label: str = ""          # shown in the UI
-    description: str = ""
-
-    @abstractmethod
-    def visit(self, ctx: TickerWeek, p: Params) -> Signal:
-        """Decide whether to buy `ctx.ticker` this week."""
-
-
-STRATEGIES: dict = {}
-
-
-def register(cls):
-    """Class decorator: make a strategy selectable by its key."""
-    inst = cls()
-    if not inst.key:
-        raise ValueError(f"{cls.__name__} needs a non-empty `key`.")
-    STRATEGIES[inst.key] = inst
-    return cls
-
-
-def resolve_strategies(keys):
-    keys = list(dict.fromkeys(keys))  # de-duplicate, keep order
-    if not keys:
-        raise ValueError("Select at least one strategy.")
-    unknown = [k for k in keys if k not in STRATEGIES]
-    if unknown:
-        raise ValueError(f"Unknown strategy {unknown}. Registered: {list(STRATEGIES)}")
-    return [STRATEGIES[k] for k in keys]
-
-
-class _NGramStrategy(Strategy):
-    """Recency-weighted 4-gram predictor over the L/P history; buys when it predicts 'P' with enough confidence."""
-    invert = False
-
-    def visit(self, ctx, p):
-        train_str = "".join(ctx.history)
-        if self.invert:  # trend shift: swap the L/P labels before predicting
-            train_str = train_str.translate(str.maketrans("LP", "PL"))
-        pred_char, prob = get_recency_ngram_prediction(train_str, 4, p.decay_factor)
-        confidence = round(prob * 100, 2)
-        return Signal(pred_char == 'P' and confidence >= p.confidence_cutoff, confidence)
-
-
-@register
-class TrendShiftOff(_NGramStrategy):
-    key = "trend_shift_off"
-    label = "Trend shift OFF"
-    description = "N-gram on the L/P history as is: buys where the pattern predicts 'P'."
-
-
-@register
-class TrendShiftOn(_NGramStrategy):
-    key = "trend_shift_on"
-    label = "Trend shift ON"
-    description = "Same n-gram with L/P swapped first: buys where the plain pattern would predict 'L'."
-    invert = True
-
-
-# ==========================================
-# WEEKLY CAPITAL COMPOUNDING / REBASING
-# ==========================================
-def _scale_trades_for_week(week_raw_trades: pd.DataFrame, base_cap: float, p: Params) -> pd.DataFrame:
-    """Allocate and cost a single week's raw trades using `base_cap` as the weekly pool."""
-    if week_raw_trades.empty:
-        return pd.DataFrame()
-    week_params = replace(p, weekly_capital=float(base_cap))
-    alloc_week, _ = allocate_capital(week_raw_trades, week_params)
-    return apply_transaction_costs(alloc_week, week_params)
-
-
-def apply_weekly_capital_compounding(weekly_df, p: Params, raw_trades: pd.DataFrame | None = None):
-    """Rebase each week's capital and scale trade sizes on both profit and loss when enabled.
-
-    When `p.compound_weekly_capital` is True:
-    - Week 1 starts at `p.weekly_capital`.
-    - When `raw_trades` is provided, each week's trades are sized and costed against that
-      week's `base_cap` (via `weekly_capital = base_cap`) so profits and losses compound
-      into both trade sizes and next week's capital base.
-    Idle capital earns `p.idle_interest_rate` p.a. (simple interest, rate / 365 per day) in two stages:
-    1. Mon-Fri (5 days): only the part of the week's base capital that is not invested earns interest, plus cash
-       freed by a sale from the sell date until Friday.
-    2. Sat-Sun (2 days): the WHOLE week-end capital (base + trade net PnL + Mon-Fri interest) earns interest.
-    i.e. compounded = base + net_pnl + (1 + r*5/365)-style weekday interest on cash,
-         next_week_capital = compounded * (1 + r*2/365).
-    Total interest is added to `net_rupees` (and reported in `interest_rupees`); next week is invested from
-    `next_week_capital`.
-    When `p.compound_weekly_capital` is False:
-    - Every week uses a fixed `p.weekly_capital` base.
-    """
-    out = weekly_df.copy()
-    if out.empty:
-        out['base_capital'] = pd.Series(dtype=float)
-        out['rebased_next_capital'] = pd.Series(dtype=float)
-        out['interest_rupees'] = pd.Series(dtype=float)
-        out['trade_net_rupees'] = pd.Series(dtype=float)
-        return out, pd.DataFrame()
-
-    compounding = bool(getattr(p, "compound_weekly_capital", False))
-    daily_rate = float(getattr(p, "idle_interest_rate", 0.0) or 0.0) / 365.0
-
-    use_scaled_trades = compounding and raw_trades is not None and not raw_trades.empty
-    if use_scaled_trades:
-        wk_raw = raw_trades.copy()
-        wk_raw['_week_period'] = pd.to_datetime(wk_raw['buy_date']).dt.to_period('W')
-        grouped_raw = {k: g.drop(columns=['_week_period']) for k, g in wk_raw.groupby('_week_period')}
-    else:
-        grouped_raw = {}
-
-    current_base = float(p.weekly_capital)
-    base_caps = []
-    next_caps = []
-    invested_list = []
-    freed_list = []
-    trade_net_list = []
-    interest_list = []
-    totals_list = []
-    scaled_trade_frames = []
-
-    for _, row in out.iterrows():
-        wk = row['week_period']
-        base_cap = current_base if compounding else float(p.weekly_capital)
-
-        if use_scaled_trades:
-            w_trades = _scale_trades_for_week(grouped_raw.get(wk, pd.DataFrame()), base_cap, p)
-            if not w_trades.empty:
-                scaled_trade_frames.append(w_trades)
-                inv_k = float(w_trades['position_capital'].sum())
-                net_pnl_k = float(w_trades['net_profit_rupees'].sum())
-                week_sat = wk.start_time + pd.Timedelta(days=5)
-                idle_days = (week_sat - pd.to_datetime(w_trades['sell_date'])).dt.days.clip(lower=0, upper=5)
-                sold = ~w_trades['carry_out'].fillna(False).astype(bool) if 'carry_out' in w_trades else True
-                proceeds = w_trades['position_capital'] + w_trades['net_profit_rupees']
-                freed_k = float((proceeds * idle_days * sold).sum())
-            else:
-                inv_k = 0.0
-                net_pnl_k = 0.0
-                freed_k = 0.0
-        else:
-            inv_k = float(row.get('invested', 0.0) or 0.0)
-            net_pnl_k = float(row.get('net_rupees', 0.0) or 0.0)
-            freed_k = float(row.get('freed_cash_days', 0.0) or 0.0)
-
-        # Mon-Fri: interest only on cash that was idle (never invested, or freed by a sale)
-        weekday_interest = daily_rate * (max(base_cap - inv_k, 0.0) * 5.0 + freed_k)
-        # Friday close: capital = base + trade net PnL + weekday interest
-        compounded_capital = max(0.0, base_cap + net_pnl_k + weekday_interest)
-        # Sat-Sun: the whole capital earns interest for 2 days
-        weekend_interest = daily_rate * 2.0 * compounded_capital
-        idle_interest = weekday_interest + weekend_interest
-        total_net = net_pnl_k + idle_interest
-        rebased_end = compounded_capital + weekend_interest
-
-        base_caps.append(base_cap)
-        next_caps.append(rebased_end)
-        invested_list.append(inv_k)
-        freed_list.append(freed_k)
-        trade_net_list.append(net_pnl_k)
-        interest_list.append(idle_interest)
-        totals_list.append(total_net)
-
-        if compounding:
-            current_base = rebased_end
-
-    out['invested'] = invested_list
-    out['freed_cash_days'] = freed_list
-    out['trade_net_rupees'] = trade_net_list
-    out['interest_rupees'] = interest_list
-    out['net_rupees'] = totals_list  # trade net PnL + idle-capital interest
-    out['base_capital'] = base_caps
-    out['rebased_next_capital'] = next_caps
-
-    scaled_trades_df = pd.concat(scaled_trade_frames, ignore_index=True) if scaled_trade_frames else pd.DataFrame()
-    return out, scaled_trades_df
-
-
-# ==========================================
 # SIMULATION ENGINE
 # ==========================================
 @dataclass
@@ -330,36 +98,18 @@ class _StrategyRun:
     (its stand-alone track record, which is what the capital split is scored on)."""
     halted: bool = False
     week_pnls: list = field(default_factory=list)
-    shadow_pnls: list = field(default_factory=list)
     trades: list = field(default_factory=list)
     open_pos: dict = field(default_factory=dict)  # ticker -> position still held at last Friday's exit (carry candidate)
 
 
 def resolve_picks_window(df, p: Params):
-    """Resolve the entry week and completed training cutoff for PICKS without intra-week look-ahead.
-
-    - If `p.picks_training_cutoff` is provided (e.g. Friday, Saturday/Sunday weekend, or any day in the
-      running week), anchors to the last completed Friday on or before that date (`weekday`: Mon=0..Sun=6).
-    - Passing Saturday or Sunday includes the completed Friday week (and weekend shadow updates),
-      targeting the following Monday's entry window.
-    - Passing any day of the running Mon–Thu week resolves back to the prior Friday so live intra-week
-      bars never mutate `stock_in_shadow` or pick prices.
-    """
-    latest_data_date = pd.Timestamp(pd.to_datetime(df['last_date']).max()).normalize()
-    if getattr(p, "cutoff_date", ""):
-        anchor_day = pd.Timestamp(p.cutoff_date).normalize()
-    else:
-        anchor_day = latest_data_date
-    adv = int(getattr(p, "advance_days", 0) or 0)
-    if adv > 0:
-        anchor_day = pd.Timestamp(_effective_today(anchor_day.date(), advance_days=adv)).normalize()
-
-    days_since_friday = (anchor_day.weekday() - 4) % 7
-    last_completed_friday = anchor_day - pd.Timedelta(days=days_since_friday)
-    target_entry_week = last_completed_friday + pd.Timedelta(days=3)  # Entry Monday
-    signal_week_end = target_entry_week + pd.Timedelta(days=3)      # Signal Thursday
-    is_next_week = last_completed_friday >= latest_data_date
-    return last_completed_friday, target_entry_week, signal_week_end, is_next_week
+    latest_max_date = pd.Timestamp(pd.to_datetime(
+        df["last_date"]).max()).normalize() + pd.Timedelta(hours=23)
+    this_week_monday_start = (latest_max_date.normalize() -
+                              pd.Timedelta(days=latest_max_date.dayofweek))
+    next_week_monday_start = this_week_monday_start + pd.Timedelta(days=7)
+    is_next_week = latest_max_date > next_week_monday_start
+    return next_week_monday_start, is_next_week
 
 
 def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=None):
@@ -382,33 +132,27 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
     if not all_weeks:
         return pd.DataFrame(), pd.DataFrame()
 
-    latest_week = pd.Timestamp(all_weeks[-1]).normalize()
-    latest_rows = work.loc[work['w_date'] == latest_week]
-    latest_data_date = latest_rows['last_date'].max()
-    if getattr(p, "cutoff_date", ""):
-        cutoff_day = pd.Timestamp(p.cutoff_date).normalize()
-    else:  # no cutoff: run through the latest available data
-        cutoff_day = latest_data_date + pd.Timedelta(days=1)
-    adv = int(getattr(p, "advance_days", 0) or 0)
-    if adv > 0:
-        eff_anchor = pd.Timestamp(_effective_today(cutoff_day.date(), advance_days=adv)).normalize()
-        if eff_anchor > cutoff_day:
-            cutoff_day = eff_anchor
-    cutoff_week_start = cutoff_day.to_period('W-SUN').start_time.normalize()
-    latest_thursday = latest_week + pd.Timedelta(days=3)
-    if latest_week < cutoff_week_start:
-        latest_week_complete = True
-    else:
-        latest_week_complete = bool(
-            (pd.notna(latest_data_date) and latest_data_date >= latest_thursday)
-            or cutoff_day > latest_thursday
-        )
+    latest_week_start = pd.Timestamp(all_weeks[-1]).normalize()
+    print (f"latest_week_start = {latest_week_start}") #2026-11-30 00:00:00
+    latest_rows = work.loc[work['w_date'] == latest_week_start]
+    latest_max_date = latest_rows['last_date'].max()
+    print (f"latest_max_date = {latest_max_date}") #2026-12-02 00:00:0
+    # Monday midnight start to Friday morning
+    latest_friday = latest_week_start + pd.Timedelta(days=5)
+    print (f"latest_friday = {latest_friday}") #2026-12-05 00:00:00
+    from utils import ProgramClock
+    latest_friday_ist = ProgramClock.localize(latest_friday)
+    latest_week_complete = latest_friday_ist < ProgramClock.now()
+    print (f"latest_week_complete = {latest_week_complete}") #True
 
     completed_weeks = set(pd.Timestamp(w).normalize() for w in all_weeks[:-1])
     if latest_week_complete:
-        completed_weeks.add(latest_week)
+        print ( f"Adding latest_week_complete :{latest_week_start}" ) #2026-11-30 00:00:00
+        completed_weeks.add(latest_week_start)
 
-    last_completed_friday, target_entry_week, _, _ = resolve_picks_window(work, p)
+    target_entry_week, is_next_week = resolve_picks_window(work, p)
+    print (f"target_entry_week = {target_entry_week}") #2026-12-07 00:00:00
+    print (f"is_next_week = {is_next_week}") #False
 
     has_volume = 'avg_volume' in work.columns
     median_volume_by_week = (
@@ -454,29 +198,29 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
             'chars': grp['bucket_char'].to_numpy(),
         }
 
-    def passes_liquidity(tdict, idx, is_carry_trade):
+    def passes_liquidity(tdict, idx):
         if not has_volume:
             return True
         volume = tdict['prior_volumes'][idx]
         threshold = tdict['prior_volume_medians'][idx]
         return bool(np.isfinite(volume) and np.isfinite(threshold) and volume >= threshold)
 
-    stock_in_shadow = set()
     runs = {s.key: _StrategyRun() for s in strategies}
+    shadow = ShadowLedger(False)
 
+    #BUG CODE START
     for w_idx, w_date in enumerate(all_weeks):
         if progress and w_idx % 3 == 0:
             progress(w_idx / max(len(all_weeks), 1), f"Simulating week {w_idx + 1} of {len(all_weeks)}…")
         week_dt = pd.Timestamp(w_date).normalize()
 
-        # Stop strictly before `target_entry_week` and skip incomplete weeks so intra-week
-        # price movements cannot mutate `stock_in_shadow` before picks are generated.
+        print (f"week_dt >= target_entry_week {week_dt} >= {target_entry_week}" )
         if week_dt >= target_entry_week or week_dt not in completed_weeks:
+            print ("Skipping the {week_dt} ")
             continue
 
         for run in runs.values():
             run.week_pnls.clear()
-            run.shadow_pnls.clear()
 
         for ticker, tdict in ticker_data.items():
             dates = tdict['dates']
@@ -488,7 +232,7 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
                 continue
 
             prior_volume = tdict['prior_volumes'][i]
-            was_in_shadow = ticker in stock_in_shadow
+            was_in_shadow = ticker in shadow
 
             buy_price = tdict['entries'][i]
             if not np.isfinite(buy_price) or buy_price <= 0:
@@ -514,7 +258,7 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
                 sell_price, stop_reason, sell_date = gtt_fill
                 pnl_pct = round(((sell_price - buy_price) / buy_price) * 100.0, 2)
                 exit_reason = stop_reason
-                stock_in_shadow.add(ticker)
+                shadow.park(ticker, sell_date)
             elif daily_stops is None or not has_stop_rec:
                 # Compatibility fallback when daily OHLC is unavailable for this ticker.
                 week_low = float(tdict['lows'][i]) if np.isfinite(tdict['lows'][i]) else np.nan
@@ -526,7 +270,7 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
                         "STOCK_STOP_LOSS_NODATA" if daily_stops is not None
                         else "STOCK_STOP_LOSS"
                     )
-                    stock_in_shadow.add(ticker)
+                    shadow.park(ticker, sell_date)
                 else:
                     sell_price = tdict['closes'][i]
                     sell_date = week_last_day
@@ -534,7 +278,7 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
                     exit_reason = "NORMAL_EXIT"
                     if pnl_pct <= p.stop_loss_pct:
                         exit_reason = "STOCK_STOP_LOSS"
-                        stock_in_shadow.add(ticker)
+                        shadow.park(ticker, sell_date)
             else:
                 sell_price = tdict['closes'][i]
                 sell_date = week_last_day
@@ -542,23 +286,20 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
                 exit_reason = "NORMAL_EXIT"
                 if pnl_pct <= p.stop_loss_pct:
                     exit_reason = "STOCK_STOP_LOSS"
-                    stock_in_shadow.add(ticker)
+                    shadow.park(ticker, sell_date)
 
-            if was_in_shadow:
-                if pnl_pct > 0.0:
-                    stock_in_shadow.discard(ticker)
-                else:
-                    continue
+            if shadow.skip_ticker(ticker, was_in_shadow, pnl_pct, sell_date):
+                continue
 
             ctx = TickerWeek(ticker, week_dt, tdict['chars'][:i], prior_volume)
-            liquidity_ok = passes_liquidity(tdict, i, is_carry_trade)
+            liquidity_ok = passes_liquidity(tdict, i)
             has_complete_exit = True
             for strat in strategies:
                 run = runs[strat.key]
                 if run.halted:
                     run.open_pos.pop(ticker, None)
                     if has_complete_exit:
-                        run.shadow_pnls.append(pnl_pct)
+                        shadow.record_halted(strat.key, week_dt, pnl_pct)
                     continue
                 sig = strat.visit(ctx, p)
                 if sig.buy and liquidity_ok and has_complete_exit:
@@ -591,13 +332,15 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
                 else:
                     run.open_pos.pop(ticker, None)
 
-        for run in runs.values():
+        for key, run in runs.items():
             if run.halted:
-                if run.shadow_pnls and sum(run.shadow_pnls) / len(run.shadow_pnls) > 0.0:
+                if shadow.should_resume(key, week_dt):
                     run.halted = False
+                    shadow.resume(key, week_dt)
             elif run.week_pnls and sum(run.week_pnls) / len(run.week_pnls) <= p.portfolio_halt_pct:
                 run.halted = True
-
+                shadow.halt(key, week_dt)
+    #BUG CODE END
     # Generate PICKS strictly from completed history prior to `target_entry_week`
     picks = []
     expected_prior_week = target_entry_week - pd.Timedelta(days=7)
@@ -605,7 +348,7 @@ def run_simulation(df, daily_stops, strategies, p: Params, progress=None, log=No
         if runs[strat.key].halted:
             continue
         for ticker, tdict in ticker_data.items():
-            if ticker in stock_in_shadow:
+            if ticker in shadow:
                 continue
             valid_idx = np.where(tdict['dates'] < target_entry_week.to_datetime64())[0]
             if len(valid_idx) == 0:
@@ -761,11 +504,14 @@ def analyze(p: Params, progress=None, log=lambda m: None):
     # Carry point-in-time-unaware static segment metadata from the tickers dimension
     # into trades and picks so the segment caps can be applied consistently.
     market_cap_map = _FASTA_SQL.ticker_market_cap_map(con)
-    strategies = resolve_strategies(p.strategies)
+    engine = NGramEngine(df, p)
+    strategies = engine.strategies
     raw_trades, picks_df = run_simulation(df, daily_stops, strategies, p, progress, log=log)
     raw_trades = attach_market_cap(raw_trades, market_cap_map)
     picks_df = attach_market_cap(picks_df, market_cap_map)
-    training_through, wk_start, wk_end, is_next = resolve_picks_window(df, p)
+    wk_start, is_next = resolve_picks_window(df, p)
+    wk_end = wk_start + pd.Timedelta(days=3)               # signal Thursday
+    training_through = wk_start - pd.Timedelta(days=3)     # last completed Friday
     training_label = (
         f"training data available through {training_through:%a %Y-%m-%d}"
         if pd.notna(training_through) else "no prior-week training data available"
@@ -818,7 +564,7 @@ def analyze(p: Params, progress=None, log=lambda m: None):
         # Idle-capital interest inputs: capital invested each week, and cash freed by sales
         # (proceeds x weekday days until Friday). A carried-out row is not sold, so frees nothing.
         # Weekday cash-days only (sell date up to Friday, max 5); the Sat-Sun interest is applied to the whole
-        # capital in apply_weekly_capital_compounding.
+        # capital in WeeklyCapitalCompounder.apply.
         week_sat = trades_df['week_period'].dt.start_time + pd.Timedelta(days=5)
         idle_days = (week_sat - pd.to_datetime(trades_df['sell_date'])).dt.days.clip(lower=0, upper=5)
         sold = ~trades_df['carry_out'].fillna(False).astype(bool) if 'carry_out' in trades_df else True
@@ -829,8 +575,9 @@ def analyze(p: Params, progress=None, log=lambda m: None):
             'week_period': calendar_weeks, 'trades': weekly_cnt.values,
             'net_rupees': weekly_net.values,
             'invested': weekly_invested.values, 'freed_cash_days': weekly_freed.values})
-        weekly_df, scaled_trades_df = apply_weekly_capital_compounding(weekly_df, p, raw_trades=raw_trades)
-        if p.compound_weekly_capital and not scaled_trades_df.empty:
+        compounder = WeeklyCapitalCompounder(p)  # enabled flag defaults to p.compound_weekly_capital
+        weekly_df, scaled_trades_df = compounder.apply(weekly_df, raw_trades=raw_trades)
+        if compounder.enabled and not scaled_trades_df.empty:
             trades_df = scaled_trades_df.copy()
             trades_df['sort_date'] = pd.to_datetime(trades_df['sell_date'])
             trades_df = trades_df.sort_values('sort_date', kind='stable').reset_index(drop=True)

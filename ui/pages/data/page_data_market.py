@@ -129,7 +129,6 @@ def _run_blocking(gen):
     for line in gen:
         lines.append(str(line))
         log_box.code("\n".join(lines), language="text")
-        time.sleep(0)
 
 
 # ── Quality report (rendering only; logic lives in TickerService) ────────────

@@ -108,7 +108,8 @@ from ticker_prices p, tickers t  where p.nse_symbol = t.nse_symbol;
 
 CREATE OR REPLACE VIEW benchmark_prices AS
 SELECT Date, Close, High, Low, Open, Volume, Ticker, split_part(Ticker, '.', 1) AS nse_symbol, year
-FROM "data/benchmark/year=*/*.parquet";
+FROM "data/benchmark/year=*/*.parquet"
+where Date not in ( DATE '2019-12-19', DATE '2019-12-20');
 
 CREATE OR REPLACE VIEW ticker_momentum AS
 SELECT

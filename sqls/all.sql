@@ -5,3 +5,5 @@
 .read sqls/algo_momentum.sql
 .read sqls/buy_candidates.sql
 .read sqls/candle.sql
+.read algo/turnover/stoploss-java/src/main/sqls/algo.sql
+.read algo/turnover/stoploss-java/src/main/sqls/algo_pipeline.sql

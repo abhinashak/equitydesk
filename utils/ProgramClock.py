@@ -1,6 +1,7 @@
 import os
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
+import pandas as pd
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -13,3 +14,6 @@ def now(tz=IST) -> datetime:
 
 def today(tz=IST) -> date:
     return now(tz).date()
+
+def localize(aDate, tz=IST) -> date:
+    return pd.Timestamp(aDate).tz_localize(tz=IST)

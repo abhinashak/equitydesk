@@ -119,7 +119,7 @@ def build_weekly_momentum_sql(start_date: str | date, cutoff_date: str | date) -
         current_week_ret,
         CASE WHEN current_week_ret < 0 THEN 'L' ELSE 'P' END AS bucket_char
     FROM ranked_momentum
-    WHERE w_date BETWEEN '{start_date}' AND '{cutoff_date}'
+    WHERE w_date BETWEEN DATE '{start_date}' AND DATE '{cutoff_date}'
       AND prior_week_ret IS NOT NULL
     ORDER BY ticker, w_date ASC;
     """
@@ -232,6 +232,7 @@ def load_market_data(con, p, log, cache_dir):
             pass
 
     log("[Cache Miss] Executing DuckDB query for market data…")
+    print ( "load_market_data > {p.start_date} till {cutoff_date}")
     df = con.execute(
         build_weekly_momentum_sql(start_date=p.start_date, cutoff_date=p.cutoff_date)
     ).fetchdf()
