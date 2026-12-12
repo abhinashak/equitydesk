@@ -20,14 +20,19 @@ CREATE OR REPLACE TABLE ip_params AS SELECT
   50                   AS mom_days,            -- price movement = close / close[mom_days sessions ago] - 1
   'value'              AS mom_wt,              -- value: weight ~ size of the rise | rank: weight ~ rank (flatter)
 
+  -- VIX gate. risk_off = no tickers suggested on that date (book goes to cash). First match wins:
+  --   1) VIX outside [vix_rise_max, vix_fall_max]        -> invest
+  --   2) falling: roc_fall <= vix_fall_roc               -> invest
+  --   3) rising : roc_rise >= vix_rise_roc               -> stay out
+  --   4) otherwise                                       -> invest
+  -- roc_rise = vix_close / vix_close[vix_rise_days sessions ago] - 1
+  -- roc_fall = vix_close / vix_close[vix_fall_days sessions ago] - 1
   19                   AS vix_rise_days,       -- look-back (sessions) for the rise test
   15.0                 AS vix_rise_max,        -- lower edge of the band
   0.25                 AS vix_rise_roc,        -- rising  if roc_rise >= this (+25%);  999 = never rising
-
+  05                    AS vix_fall_days,       -- look-back (sessions) for the fall test
   25.0                 AS vix_fall_max,        -- upper edge of the band (999 = band applies to every VIX above vix_rise_max)
-  03                   AS vix_fall_days,       -- look-back (sessions) for the fall test
-  0.25                AS vix_fall_roc,        -- falling if roc_fall <= this (-10%);  -999 = never falling
-  true                 AS vix_drift_invest,    -- in the band, neither rising nor falling: true = invest, false = stay out
+  -999                AS vix_fall_roc,        -- falling if roc_fall <= this (-10%);  -999 = never falling
   '^INDIAVIX'          AS vix_ticker,
   'INDIAVIX'           AS vix_sym;
 
@@ -74,10 +79,11 @@ WITH base AS (
   LEFT JOIN base mf ON mf.rn = b.rn - p.vix_fall_days
 )
 SELECT r.date, r.vix_close, r.vix_roc_rise, r.vix_roc_fall,
-       (r.vix_close >= p.vix_rise_max AND r.vix_close <= p.vix_fall_max            -- inside the band
-        AND ( coalesce(r.vix_roc_rise >= p.vix_rise_roc, false)                    -- rising: stay out
-              OR (NOT p.vix_drift_invest AND NOT coalesce(r.vix_roc_fall <= p.vix_fall_roc, false)) )  -- drifting: per switch
-       ) AS risk_off
+       CASE WHEN r.vix_close < p.vix_rise_max OR r.vix_close > p.vix_fall_max THEN false   -- 1) outside band: invest
+            WHEN coalesce(r.vix_roc_fall <= p.vix_fall_roc, false)             THEN false   -- 2) falling: invest
+            WHEN coalesce(r.vix_roc_rise >= p.vix_rise_roc, false)             THEN true    -- 3) rising: stay out
+            ELSE false                                                                      -- 4) otherwise: invest
+       END AS risk_off
 FROM roc r CROSS JOIN ip_params p;
 
 CREATE OR REPLACE TABLE ip_feat AS
