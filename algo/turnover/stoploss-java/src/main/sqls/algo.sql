@@ -18,7 +18,23 @@ CREATE OR REPLACE TABLE ip_params AS SELECT
   0.80                 AS ens_turnover,        -- share of the book that follows the turnover ranking
                                                -- (the rest, 1 - ens_turnover, follows positive price movement)
   50                   AS mom_days,            -- price movement = close / close[mom_days sessions ago] - 1
-  'value'              AS mom_wt;              -- value: weight ~ size of the rise | rank: weight ~ rank (flatter)
+  'value'              AS mom_wt,              -- value: weight ~ size of the rise | rank: weight ~ rank (flatter)
+  -- VIX gate. risk_off = no tickers suggested on that date (book goes to cash).
+  --   VIX < vix_rise_max                       : normal market  -> invest
+  --   VIX > vix_fall_max                       : normal market  -> invest
+  --   vix_rise_max <= VIX <= vix_fall_max      : the band, direction decides:
+  --        VIX rising  (vix_roc >= vix_rise_roc) -> rise rule : DON'T invest
+  --        VIX falling (vix_roc <= vix_fall_roc) -> fall rule : invest
+  --        in between  (drifting)                -> vix_drift_invest decides (true = invest, false = don't)
+  -- vix_roc = vix_close / vix_close[vix_roc_days sessions ago] - 1
+  22.0                 AS vix_rise_max,        -- lower edge of the band
+  24.0                 AS vix_fall_max,        -- upper edge of the band (set 999 to apply the band to every VIX above vix_rise_max)
+  20                    AS vix_roc_days,        -- look-back (sessions) for the rate of change
+  0.20                 AS vix_rise_roc,        -- roc >= this counts as "rising" (+15% over vix_roc_days); 999 = never rising
+  0.15                  AS vix_fall_roc,        -- roc <= this counts as "falling"; -999 = never falling
+  true                 AS vix_drift_invest,    -- in the band, neither rising nor falling: true = invest, false = stay out
+  '^INDIAVIX'          AS vix_ticker,
+  '^INDIAVIX'           AS vix_sym;
 
 -- ---------- ingest ----------
 CREATE OR REPLACE TABLE ip_stocks AS
@@ -44,6 +60,28 @@ SELECT date, bench_close FROM (
 ) x
 QUALIFY row_number() OVER (PARTITION BY date ORDER BY bench_close DESC) = 1;
 
+CREATE OR REPLACE TABLE ip_vix AS
+WITH base AS (
+  SELECT date, vix_close, row_number() OVER (ORDER BY date) AS rn FROM (
+    SELECT CAST("Date" AS DATE) AS date, CAST("Close" AS DOUBLE) AS vix_close
+    FROM benchmark_prices b CROSS JOIN ip_params p
+    WHERE (UPPER("Ticker") = UPPER(p.vix_ticker) OR UPPER("nse_symbol") = UPPER(p.vix_sym))
+      AND CAST("Date" AS DATE) >= p.start_date - p.warmup_days
+      AND "Close" > 0
+  ) x
+  QUALIFY row_number() OVER (PARTITION BY date ORDER BY vix_close DESC) = 1
+), roc AS (
+  SELECT b.date, b.vix_close, b.vix_close / m.vix_close - 1.0 AS vix_roc
+  FROM base b CROSS JOIN ip_params p
+  LEFT JOIN base m ON m.rn = b.rn - p.vix_roc_days
+)
+SELECT r.date, r.vix_close, r.vix_roc,
+       (r.vix_close >= p.vix_rise_max AND r.vix_close <= p.vix_fall_max          -- inside the band
+        AND ( coalesce(r.vix_roc >= p.vix_rise_roc, false)                          -- rising fast: stay out
+              OR (NOT p.vix_drift_invest AND NOT coalesce(r.vix_roc <= p.vix_fall_roc, false)) )  -- drifting: per switch
+       ) AS risk_off
+FROM roc r CROSS JOIN ip_params p;
+
 CREATE OR REPLACE TABLE ip_feat AS
 WITH ip_feat_base as (
     SELECT symbol, date, market_cap, open, close,
@@ -56,9 +94,11 @@ WITH ip_feat_base as (
     FROM ip_feat_base b CROSS JOIN ip_params p
     LEFT JOIN ip_feat_base m ON m.symbol = b.symbol AND m.rn = b.rn - p.mom_days
 )
-select * from
-ip_feat_mom CROSS JOIN ip_params p
-where date >= p.start_date and to60 is not NULL;
+select f.*, p.*, v.vix_close, v.vix_roc
+from ip_feat_mom f CROSS JOIN ip_params p
+ASOF LEFT JOIN ip_vix v ON f.date >= v.date          -- latest VIX close on or before the date (no look-ahead)
+where f.date >= p.start_date and f.to60 is not NULL
+  and (v.risk_off IS NULL OR NOT v.risk_off);   -- risk_off  =>  zero rows  =>  zero suggestions
 
 -- ---------- turnover versus close-to-close price direction ----------
 -- Turnover proxy = close * volume. Returns use today's close versus the prior
@@ -92,6 +132,12 @@ WHERE r.date >= p.start_date
 CREATE OR REPLACE TABLE ip_cal AS
 SELECT row_number() OVER (ORDER BY date) - 1 AS idx, date AS dt
 FROM ip_bench WHERE date >= (SELECT start_date FROM ip_params);
+
+-- VIX gate per trading day (for algo_pipeline.sql: risk_off = 1 means hold cash / no picks)
+CREATE OR REPLACE TABLE ip_vix_gate AS
+SELECT c.idx, c.dt, v.vix_close, v.vix_roc, coalesce(v.risk_off, false) AS risk_off
+FROM ip_cal c
+ASOF LEFT JOIN ip_vix v ON c.dt >= v.date;
 
 -- =====================================================================================
 -- REBALANCE CALENDAR
