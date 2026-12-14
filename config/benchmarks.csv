@@ -11,7 +11,7 @@ NIFTY_Metal,^CNXMETAL,benchmark
 NIFTY_Energy,^CNXENERGY,benchmark
 NIFTY_Realty,^CNXREALTY,benchmark
 NIFTY_PSU_Bank,^CNXPSUBANK,benchmark
-NIFTY_500,NIFTYBEES.NS,benchmark
+NIFTY_SMALLCAP,NIFTYSMLCAP250.NS,benchmark
 NIFTY_Financial_Services,BANKBEES.NS,benchmark
 NIFTYBEES,NIFTYBEES.NS,benchmark
 Next_50,JUNIORBEES.NS,benchmark

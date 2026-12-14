@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<scxml xmlns="http://www.w3.org/2005/07/scxml" version="1.0" datamodel="jexl" initial="dayStart" name="TradingDay">
+  <datamodel>
+    <data id="immediate" expr="false"/>
+    <data id="scheduled" expr="false"/>
+    <data id="gatesPassed" expr="true"/>
+    <data id="vixEnabled" expr="true"/>
+    <data id="portfolioStopEnabled" expr="true"/>
+    <data id="stockStopEnabled" expr="true"/>
+    <data id="rebalanceChurnEnabled" expr="true"/>
+    <data id="trimCooldownEnabled" expr="true"/>
+    <data id="buyCooldownEnabled" expr="true"/>
+    <data id="minimumOrderEnabled" expr="true"/>
+    <data id="route" expr="'NO_ACTION'"/>
+  </datamodel>
+  <state id="dayStart"><transition event="day.begin" target="classify"/></state>
+  <state id="classify">
+    <transition cond="immediate" target="immediateGates"/>
+    <transition cond="!immediate &amp;&amp; scheduled" target="rebalanceChurnGate"/>
+    <transition target="noAction"/>
+  </state>
+  <state id="immediateGates">
+    <onentry><assign location="route" expr="'IMMEDIATE'"/></onentry>
+    <transition cond="gatesPassed" target="vixGate"/>
+    <transition target="noAction"/>
+  </state>
+  <state id="vixGate">
+    <transition cond="vixEnabled" target="portfolioStoplossGate"/>
+    <transition target="portfolioStoplossGate"/>
+  </state>
+  <state id="portfolioStoplossGate">
+    <transition cond="portfolioStopEnabled" target="stockStoplossGate"/>
+    <transition target="stockStoplossGate"/>
+  </state>
+  <state id="stockStoplossGate">
+    <transition cond="stockStopEnabled" target="trimCooldownGate"/>
+    <transition target="trimCooldownGate"/>
+  </state>
+  <state id="trimCooldownGate">
+    <transition cond="trimCooldownEnabled" target="buyCooldownGate"/>
+    <transition target="buyCooldownGate"/>
+  </state>
+  <state id="buyCooldownGate">
+    <transition cond="buyCooldownEnabled" target="orderGeneration"/>
+    <transition target="orderGeneration"/>
+  </state>
+  <state id="rebalanceChurnGate">
+    <onentry><assign location="route" expr="'SCHEDULED'"/></onentry>
+    <transition cond="!rebalanceChurnEnabled || gatesPassed" target="orderGeneration"/>
+    <transition target="noAction"/>
+  </state>
+  <state id="orderGeneration">
+    <transition cond="minimumOrderEnabled" target="minimumOrderGate"/>
+    <transition target="execute"/>
+  </state>
+  <state id="minimumOrderGate"><transition target="execute"/></state>
+  <state id="execute"><transition target="tradeLedger"/></state>
+  <state id="noAction">
+    <onentry><assign location="route" expr="'NO_ACTION'"/></onentry>
+    <transition target="tradeLedger"/>
+  </state>
+  <state id="tradeLedger"><transition target="cashEquityLedger"/></state>
+  <state id="cashEquityLedger"><transition target="refreshGtt"/></state>
+  <state id="refreshGtt"><transition target="complete"/></state>
+  <final id="complete"/>
+</scxml>

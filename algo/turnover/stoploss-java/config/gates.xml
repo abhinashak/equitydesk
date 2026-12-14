@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gates
+  vix="true" portfolio-stoploss="true" stock-stoploss="true"
+  rebalance-churn="true" trim-cooldown="true" buy-cooldown="true" minimum-order="true"
+  churn-days="5" reb-reset-days="30" max-cooldowns="2"
+  trim-cooldown-days="5" trim-override-pct="0.02"
+  buy-cooldown-days="5" buy-override-pct="0.02"
+  min-order-value="5000" min-shares="1"
+  vix-rise-max="15" vix-rise-roc="0.25" vix-rise-days="19"
+  vix-fall-max="25" vix-fall-roc="-999" vix-fall-days="5"
+  trim-exposure="0" buy-exposure="1" cash-interest-rate="0.07"
+  cost-bps="5" stt-rate="0.001"/>
