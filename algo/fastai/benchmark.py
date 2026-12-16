@@ -40,8 +40,10 @@ SELL_FEE     = 20.0
 ARM_DD       = -10.0          # % from 180d max that arms the invest flag
 # BELOW SMA50 ladder (v2 tightened): 8 % at a 2 % fall ... everything by a 12 % fall
 CUM_DN       = [0.08, 0.12, 0.16, 0.24, 0.32, 0.40, 0.48, 0.64, 0.80, 0.96, 1.0]
-#CUM_DN       = [0.00, 0.1, 0.02, 0.04, 0.08, 0.12, 0.24, 0.32, 0.64, 0.96, 1.0]
 FALL_DN      = [2,    3,    4,    5,    6,    7,    8,    9,    10,   11,   12]
+
+#CUM_DN       = [0.08, 0.12, 0.16, 0.24, 0.32, 0.40, 0.48, 0.64, 0.80, 0.96, 1.0]
+#FALL_DN      = [10,    11,    12,    13,    14,    15,    16,    17,    18,   19,   20]
 DN_REQUIRES_SMA21 = True      # True: sell only when close < sma21 < sma50
 # UNARM RULE: while close > SMA50 the exit logic is disarmed -> no sells are generated, a
 # sell queued the previous day is cancelled if the open is above the previous SMA50, and
@@ -243,16 +245,203 @@ def execute(order, px, date, cash, sh, ref_sh, sold_lvl, trades):
     return cash, sh, ref_sh, sold_lvl
 
 
+
+# ------------------------------ price-data cleaning -------------------------
+CLEAN_GAP_PCT = 5.0      # a move/gap larger than this is suspect (see clean_prices)
+
+
+def load_reference(con, symbol, macro="BENCHMARK"):
+    try:
+        safe_sym = str(symbol).replace("'", "''")
+        cur = con.cursor()
+        cur.execute(f"SELECT d, c FROM {macro}('{safe_sym}')")
+        rows, names = cur.fetchall(), [x[0].lower() for x in cur.description]
+        cur.close()
+        r = pd.DataFrame(rows, columns=names)
+        r["d"] = pd.to_datetime(r["d"]).dt.normalize()
+        r["c"] = pd.to_numeric(r["c"], errors="coerce")
+        return r.dropna(subset=["c"]).drop_duplicates("d")
+    except Exception as e:                       # reference is optional
+        print(f"  [clean] reference macro {macro}('{symbol}') not usable ({e}); cleaning without it")
+        return None
+
+
+INDEX_FOR = {"NIFTYBEES": "^NSEI"}     # ETF table -> index symbol in benchmark_prices
+
+
+def load_index(con, symbol, table="benchmark_prices"):
+    """Underlying index {d, o, c} used to rebuild bad ETF opens, or None."""
+    idx_sym = INDEX_FOR.get(symbol)
+    if not idx_sym:
+        return None
+    try:
+        cur = con.cursor()
+        cur.execute(f'select CAST("Date" AS DATE) AS d, "Open" AS o, "Close" AS c from {table} '
+                    f"where nse_symbol = '{idx_sym}'")
+        rows, names = cur.fetchall(), [x[0].lower() for x in cur.description]
+        cur.close()
+        r = pd.DataFrame(rows, columns=names)
+        r["d"] = pd.to_datetime(r["d"]).dt.normalize()
+        for k in ("o", "c"):
+            r[k] = pd.to_numeric(r[k], errors="coerce")
+        return r.dropna(subset=["o", "c"]).drop_duplicates("d")
+    except Exception as e:
+        print(f"  [clean] index {idx_sym} not usable ({e}); opens will use the previous close")
+        return None
+
+
+def clean_prices(df, ref=None, idx=None, gap_pct=CLEAN_GAP_PCT, tol_pct=0.5, verbose=True):
+    """Repair bad prints in an OHLC frame (columns d,o,h,l,c,[sma7..sma50,pct_from_max]).
+
+    1. duplicate dates          -> keep the row whose close matches `ref` (else the last one)
+    2. close != ref close       -> close replaced by the reference close (> tol_pct apart)
+    3. one-day close spikes     -> row dropped when |move| > gap_pct and the next close is back
+                                   within gap_pct/2.5 of the previous close
+    4. bad OPEN prints          -> open outside [low, high], NaN/<=0, or a gap > gap_pct from the
+                                   previous close while the day's CLOSE barely moved.  Replaced by
+                                   prev_close * (index_open / index_prev_close) when `idx` is given
+                                   and that estimate validates on the clean days (else prev close)
+    4b. bad HIGH / LOW          -> a high (low) more than gap_pct beyond max (min) of open, close
+                                   and previous close is clamped to max (min) of open and close
+    5. if any close was changed/dropped, sma7/14/21/50 (and pct_from_max when my 180-calendar-day
+       definition reproduces the table's own column) are recomputed from the cleaned closes.
+    Everything repaired is printed so it can be checked against the source."""
+    df = df.copy()
+    df["d"] = pd.to_datetime(df["d"]).dt.normalize()
+    for k in ("o", "h", "l", "c"):
+        df[k] = pd.to_numeric(df[k], errors="coerce")
+    df = df.sort_values("d", kind="stable")
+    notes, rebuild = [], False
+
+    bad = df.c.isna() | (df.c <= 0)
+    if bad.any():
+        notes.append(f"{int(bad.sum())} rows with missing/non-positive close dropped")
+        df, rebuild = df[~bad], True
+
+    dup = df.duplicated("d", keep=False)
+    if dup.any():
+        if ref is not None:
+            rc = df.d.map(ref.set_index("d").c)
+            df = df.assign(_dev=(df.c / rc - 1).abs().fillna(9)).sort_values(["d", "_dev"], kind="stable")
+            df = df.drop_duplicates("d", keep="first").drop(columns="_dev")
+        else:
+            df = df.drop_duplicates("d", keep="last")
+        notes.append(f"{int(dup.sum() - df.d.isin(df.d[dup]).sum())} duplicate-date rows dropped")
+        rebuild = True
+
+    if ref is not None:
+        rc = df.d.map(ref.set_index("d").c)
+        mm = rc.notna() & ((df.c / rc - 1).abs() > tol_pct / 100)
+        if mm.any():
+            for d, a, b in list(zip(df.d[mm], df.c[mm], rc[mm]))[:10]:
+                notes.append(f"close {d.date()}: {a:.2f} -> reference {b:.2f}")
+            df.loc[mm, "c"] = rc[mm]
+            rebuild = True
+
+    for _ in range(3):
+        c = df.c
+        mv = (c / c.shift(1) - 1).abs() * 100
+        back = (c.shift(-1) / c.shift(1) - 1).abs() * 100
+        spike = (mv > gap_pct) & (back < gap_pct / 2.5)
+        if not spike.any():
+            break
+        for d, v in list(zip(df.d[spike], c[spike]))[:10]:
+            notes.append(f"close spike {d.date()} ({v:.2f}) dropped")
+        df, rebuild = df[~spike], True
+    df = df.reset_index(drop=True)
+
+    pc = df.c.shift(1)
+    gap = (df.o / pc - 1).abs() * 100
+    cmv = (df.c / pc - 1).abs() * 100
+    bad_o = (df.o.isna() | (df.o <= 0) | (df.o < df.l * 0.998) | (df.o > df.h * 1.002)
+             | ((gap > gap_pct) & (cmv < gap_pct / 2)))
+    new_o = pc.fillna(df.c)
+    how = "prev close"
+    if idx is not None and len(idx):
+        ix = idx.set_index("d")
+        io, ic = df.d.map(ix.o), df.d.map(ix.c)
+        est = pc * (io / ic.shift(1))
+        est = est.where(est.notna() & ((est / pc - 1).abs() < 0.10))
+        ok = (~bad_o) & est.notna() & df.o.notna()
+        if ok.sum() >= 50:
+            err = ((est / df.o - 1).abs() * 100)[ok]
+            q50, q90 = err.median(), err.quantile(0.9)
+            gap_only = ((new_o / df.o - 1).abs() * 100)[ok].median()
+            notes.append(f"index open-estimate check on {int(ok.sum())} clean days: median |error| "
+                         f"{q50:.2f}% (90th pct {q90:.2f}%) vs {gap_only:.2f}% for prev-close")
+            if q50 < gap_only:
+                new_o, how = est.fillna(new_o), "index-gap estimate"
+                thr = max(0.75, 4 * q90)
+                extra = est.notna() & ~bad_o & ((df.o / est - 1).abs() * 100 > thr)
+                if extra.any():
+                    notes.append(f"{int(extra.sum())} more opens differ from the index-implied open "
+                                 f"by > {thr:.2f}%")
+                    bad_o = bad_o | extra
+    if bad_o.any():
+        for i in df.index[bad_o][:15]:
+            notes.append(f"open {df.d[i].date()}: {df.o[i]:.2f} -> {new_o[i]:.2f} "
+                         f"({how}; day close {df.c[i]:.2f})")
+        if bad_o.sum() > 15:
+            notes.append(f"... and {int(bad_o.sum()) - 15} more bad opens")
+        orig_o = df.o.copy()
+        df.loc[bad_o, "o"] = new_o[bad_o]
+    else:
+        orig_o = df.o
+    df["o"] = df.o.fillna(df.c)
+
+    top = pd.concat([df.o, df.c], axis=1).max(axis=1)
+    bot = pd.concat([df.o, df.c], axis=1).min(axis=1)
+    top_all, bot_all = pd.concat([top, pc], axis=1).max(axis=1), pd.concat([bot, pc], axis=1).min(axis=1)
+    bad_h = (df.h.isna() | (df.h > top_all * (1 + gap_pct / 100))
+             | (bad_o & (df.h >= orig_o * 0.999)))          # the glitch print also landed in High
+    bad_l = df.l.isna() | (df.l < bot_all * (1 - gap_pct / 100))
+    if bad_h.any() or bad_l.any():
+        notes.append(f"{int(bad_h.sum())} bad highs and {int(bad_l.sum())} bad lows clamped to the "
+                     f"open/close range")
+    df.loc[bad_h, "h"] = top[bad_h]
+    df.loc[bad_l, "l"] = bot[bad_l]
+    df["h"] = pd.concat([df.h, df.o, df.c], axis=1).max(axis=1)
+    df["l"] = pd.concat([df.l, df.o, df.c], axis=1).min(axis=1)
+
+    if rebuild:
+        for w in (7, 14, 21, 50):
+            if f"sma{w}" in df:
+                df[f"sma{w}"] = df.c.rolling(w, min_periods=w).mean()
+        if "pct_from_max" in df:
+            cand = 100 * (df.c / df.set_index("d").c.rolling("180D").max().values - 1)
+            if (cand - df.pct_from_max).abs().median() < 0.05:
+                df["pct_from_max"] = cand
+            else:
+                notes.append("pct_from_max NOT recomputed (180-calendar-day definition does not "
+                             "match the table); check that column")
+        notes.append("sma7/14/21/50 recomputed from the cleaned closes")
+    if verbose:
+        print("\n[clean] price data: " + ("no repairs needed" if not notes else f"{len(notes)} note(s)"))
+        for n in notes:
+            print("  [clean] " + n)
+        print()
+    return df
+
+
 def max_dd(s):
     return (s / s.cummax() - 1).min()
 
 
 def main(table):
     con = get_connection()
-    cur = con.execute(f"select * from {table}")
-    df = pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])
-    df["d"] = pd.to_datetime(df["d"])
-    df = df.sort_values("d").reset_index(drop=True)
+    try:
+        safe_sym = str(table).replace("'", "''")
+        cur = con.execute(f"SELECT * FROM BENCHMARK('{safe_sym}')")
+        try:
+            df = pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])
+        finally:
+            cur.close()
+        df["d"] = pd.to_datetime(df["d"])
+        df = df.sort_values("d").reset_index(drop=True)
+        if "--clean" in sys.argv and "--no_clean" not in sys.argv:
+            df = clean_prices(df, load_reference(con, table), load_index(con, table))
+    finally:
+        con.close()
     res, trades = backtest(df)
 
     # benchmark: buy & hold at first execution price
@@ -308,9 +497,9 @@ def main(table):
           f"({(ab.expo>=.99).mean():.1%}) | min exposure {ab.expo.min():.1%} | avg {ab.expo.mean():.1%}")
     print(f"  CHECK sells executed on days that closed above SMA50: {len(sells_above)}")
 
-    yr.to_csv("yearly_performance.csv", index=False)
-    trades.to_csv("trades.csv", index=False)
-    res.to_csv("equity_curve.csv", index=False)
+    yr.to_csv("outputs/yearly_performance.csv", index=False)
+    trades.to_csv("outputs/trades.csv", index=False)
+    res.to_csv("outputs/equity_curve.csv", index=False)
 
     try:
         import matplotlib
@@ -329,4 +518,4 @@ def main(table):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "NIFTYBEES")
+    main(next((x for x in sys.argv[1:] if not x.startswith("--")), "NIFTYBEES"))

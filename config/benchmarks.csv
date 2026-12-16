@@ -1,4 +1,9 @@
 Name,Yahoo Symbol,Sector
+METALIETF,METALIETF.NS,benchmark
+HDFCMOMENT,HDFCMOMENT.NS,benchmark
+GROWWSC250,GROWWSC250.NS,benchmark
+ICICIM150,MIDCAPIETF.NS,benchmark
+MODEFENCE,MODEFENCE.NS,benchmark
 NIFTY_50,^NSEI,benchmark
 INDIA_VIX,^INDIAVIX,benchmark
 NIFTY_IT,^CNXIT,benchmark
@@ -29,3 +34,4 @@ NIFTY_MNC,^CNXMNC,benchmark
 NIFTY_Infrastructure,^CNXINFRA,benchmark
 GOLD,GOLDBEES.NS,benchmark
 SILVER,SILVERBEES.NS,benchmark
+MOM30IETF,MOM30IETF.NS,benchmark

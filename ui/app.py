@@ -14,7 +14,7 @@ from bll.config_service import ConfigService
 from ui.layout import inject_css, render_sidebar
 from ui.pages import page_sql_lab
 from ui.pages.screens import page_portfolio_evaluator
-from ui.algos import page_algo_momentum, page_algo_ga
+from ui.algos import page_algo_momentum
 from ui.pages import one_ticker_gates
 
 # ── Page config ───────────────────────────────────────────────────────────────
@@ -65,8 +65,8 @@ elif page == "algo_ga":
     page_algo_ga.render()
 elif page == "algo_momentum":
     page_algo_momentum.render()
-elif page == "algo_fasta":
-    from algo.fasta_working.fasta_ui_working import render; render()
+elif page == "algo_fastai":
+    from algo.fastai.fastai_ui import render; render()
 elif page == "morning_entry":
     from ui.algos.buy_timing_ui import  render; render()
 elif page == "quality_gates":

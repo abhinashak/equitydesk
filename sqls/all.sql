@@ -5,5 +5,6 @@
 .read sqls/algo_momentum.sql
 .read sqls/buy_candidates.sql
 .read sqls/candle.sql
-.read algo/turnover/stoploss-java/src/main/sqls/stockreco.sql
-.read algo/turnover/stoploss-java/src/main/sqls/prices_sma.sql
+.read algo/fastai/sqls/call_trades.sql
+.read algo/fastai/sqls/prices_sma.sql
+.read algo/fastai/sqls/call_trades.sql

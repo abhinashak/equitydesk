@@ -37,10 +37,8 @@ COSTS / CASH   (same as benchmark.py)
     idle cash earns 6.5 % p.a. accrued daily on calendar days.
 """
 import argparse
-import hashlib
 import math
 import os
-import pickle
 import sys
 import warnings
 
@@ -79,31 +77,13 @@ def weights_sql(day):
 class DBWeights:
     """Fetches (and caches) ip_w_on weights for a day, using utils.db_utils.get_connection()."""
 
-    def __init__(self, conn=None, use_disk_cache=True):
+    def __init__(self, conn=None):
         if conn is None:
             from utils.db_utils import get_connection
             conn = get_connection()
         self.conn = conn
         self._cache = {}
         self._px_cache = {}               # (date, symbol) -> price (None = not found)
-        self._hist = {}                   # symbol -> DataFrame[open, close] indexed by date
-        self._horizon = None              # (lo, hi) date range of the whole backtest
-        self._disk = None
-        if use_disk_cache:
-            tag = hashlib.md5(repr(WEIGHTS_ARGS).encode()).hexdigest()[:12]
-            os.makedirs(".ipw_cache", exist_ok=True)
-            self._disk = os.path.join(".ipw_cache", f"weights_{tag}.pkl")
-            if os.path.exists(self._disk):
-                try:
-                    with open(self._disk, "rb") as f:
-                        self._cache = pickle.load(f)
-                except Exception:
-                    self._cache = {}
-
-    def _save(self):
-        if self._disk:
-            with open(self._disk, "wb") as f:
-                pickle.dump(self._cache, f)
 
     def close(self):
         try:
@@ -111,15 +91,10 @@ class DBWeights:
         except Exception:
             pass
 
-    def set_horizon(self, lo, hi):
-        """Backtest date range; lets price history be bulk-loaded once per symbol."""
-        self._horizon = (pd.Timestamp(lo), pd.Timestamp(hi))
-
     def get(self, asof):
         key = pd.Timestamp(asof).strftime("%Y-%m-%d")
         if key not in self._cache:
             self._cache[key] = self._normalise(self._query(key), key)
-            self._save()
         return self._cache[key]
 
     def _query(self, day):
@@ -131,79 +106,6 @@ class DBWeights:
         finally:
             cur.close()
         return pd.DataFrame(rows, columns=cols)
-
-    def _load_hist(self, symbols):
-        """ONE query for the full backtest range of every symbol not yet in memory."""
-        need = [x for x in symbols if x not in self._hist]
-        if not need:
-            return
-        lo, hi = self._horizon
-        sql = f"""
-            SELECT symbol, d, open, close FROM (
-                SELECT
-                    CASE WHEN UPPER(TRIM(CAST(t."nse_symbol" AS VARCHAR))) IS NOT NULL
-                          AND UPPER(TRIM(CAST(t."nse_symbol" AS VARCHAR))) <> ''
-                         THEN UPPER(TRIM(CAST(t."nse_symbol" AS VARCHAR)))
-                         ELSE UPPER(TRIM(CAST(t."Ticker" AS VARCHAR)))
-                    END AS symbol,
-                    CAST(t."Date" AS DATE) AS d,
-                    CAST(t."Open" AS DOUBLE) AS open,
-                    CAST(t."Close" AS DOUBLE) AS close,
-                    CAST(t."Volume" AS BIGINT) AS volume
-                FROM ticker_prices_extended t
-                WHERE t."Close" > 0 AND t."Open" > 0 AND t."High" >= t."Low" AND t."Volume" > 0
-                  AND CAST(t."Date" AS DATE) <= DATE '{hi:%Y-%m-%d}'
-                  AND CAST(t."Date" AS DATE) >= DATE '{lo:%Y-%m-%d}' - 30
-            ) q
-            WHERE symbol IN ({", ".join(_lit(x) for x in need)})
-            QUALIFY row_number() OVER (PARTITION BY symbol, d ORDER BY volume DESC) = 1
-        """
-        cur = self.conn.cursor()
-        try:
-            cur.execute(sql)
-            rows = cur.fetchall()
-        finally:
-            cur.close()
-        df = pd.DataFrame(rows, columns=["symbol", "d", "open", "close"])
-        df["d"] = pd.to_datetime(df["d"])
-        for sym, g in df.groupby("symbol"):
-            self._hist[str(sym)] = g.set_index("d")[["open", "close"]].sort_index()
-        for x in need:                                   # symbols with no rows at all
-            self._hist.setdefault(x, pd.DataFrame(columns=["open", "close"], dtype=float))
-
-    def _lookup(self, sym, day):
-        """Open on `day`, else last close within the previous 30 days, else None (in memory)."""
-        h = self._hist.get(sym)
-        if h is None or h.empty:
-            return None
-        i = h.index.searchsorted(day, side="right") - 1
-        if i < 0:
-            return None
-        d = h.index[i]
-        if (day - d).days > 30:
-            return None
-        return float(h.open.iat[i] if d == day else h.close.iat[i])
-
-    def mark_prices(self, held, asof):
-        """{symbol: price} for valuing holdings on `asof`.  No ip_w_on call: uses weights already
-        fetched for that day if any, otherwise the in-memory price history."""
-        day = pd.Timestamp(asof)
-        key = day.strftime("%Y-%m-%d")
-        px = {}
-        if key in self._cache:
-            w = self._cache[key]
-            px = dict(zip(w.symbol, w.pxo))
-        miss = [x for x in held if x not in px]
-        if miss:
-            if self._horizon is not None:
-                self._load_hist(miss)
-                for x in miss:
-                    p = self._lookup(x, day)
-                    if p is not None:
-                        px[x] = p
-            else:
-                px.update(self._open_prices(miss, asof))
-        return px
 
     def _open_prices(self, symbols, asof):
         """{symbol: price} straight from ticker_prices_extended: the open on `asof`, or the last
@@ -409,7 +311,7 @@ def load_table(conn, table):
     """Whole <table> (e.g. NIFTYBEES) as a DataFrame."""
     cur = conn.cursor()
     try:
-        cur.execute(f"select * from {table}")
+        cur.execute(f"select * from BENCHMARK('{table}')")
         rows, cols = cur.fetchall(), [d[0] for d in cur.description]
     finally:
         cur.close()
@@ -440,8 +342,6 @@ def run(df, provider, capital=CAPITAL):
     book = Book(capital)
 
     dates = [pd.Timestamp(x) for x in df.d]
-    if hasattr(provider, "set_horizon"):
-        provider.set_horizon(dates[0], dates[-1])
     # marks = portfolio value at the open of every trading day
     marks = {dates[0]: capital}
     next_rebal = dates[0] + pd.Timedelta(days=REBALANCE_DAYS)
@@ -479,7 +379,8 @@ def run(df, provider, capital=CAPITAL):
                 next_rebal = t + pd.Timedelta(days=REBALANCE_DAYS)
 
         if book.hold:
-            px = provider.mark_prices(list(book.hold), t)
+            w = provider.with_held(provider.get(t), t, list(book.hold))
+            px = dict(zip(w.symbol, w.pxo))
             miss = [s for s in book.hold if s not in px]
             if miss:
                 warnings.warn(f"{t.date()}: mark uses last known price for {miss}")
@@ -576,22 +477,27 @@ def main():
     ap.add_argument("--start")
     ap.add_argument("--end")
     ap.add_argument("--capital", type=float, default=CAPITAL)
-    ap.add_argument("--no_cache", action="store_true", help="ignore/skip the on-disk ip_w_on cache")
+    ap.add_argument("--no_clean", action="store_true", help="skip the price-data cleaning step")
     add_weight_args(ap)
     a = ap.parse_args()
     set_weight_args(a)
 
-    provider = DBWeights(use_disk_cache=not a.no_cache)
+    provider = DBWeights()
     try:
         df = load_table(provider.conn, a.table)
         df["d"] = pd.to_datetime(df["d"])
         df = df.sort_values("d")
+        if not a.no_clean:
+            df = nb.clean_prices(df, nb.load_reference(provider.conn, a.table),
+                                  nb.load_index(provider.conn, a.table))
         if a.start:
             df = df[df.d >= a.start]
         if a.end:
             df = df[df.d <= a.end]
         orders, snaps, book, marks = run(df, provider, a.capital)
-        bench = load_benchmark(provider.conn, a.table)
+        # NIFTY buy & hold marked at the (cleaned) open, not at the raw table open
+        bench = pd.Series(df.o.values, index=pd.to_datetime(df.d.values)) if not a.no_clean \
+            else load_benchmark(provider.conn, a.table)
     finally:
         provider.close()
 
@@ -600,9 +506,9 @@ def main():
     print("\nREBALANCE / ENTRY / EXIT LOG")
     print(snaps.to_string(index=False) if len(snaps) else "  (none)")
     print_report(a.table, yr, tot, orders, len(book.hold), book.cash)
-    orders.to_csv("portfolio_orders.csv", index=False)
-    snaps.to_csv("portfolio_rebalances.csv", index=False)
-    yr.to_csv("portfolio_yearly.csv", index=False)
+    orders.to_csv("outputs/portfolio_orders.csv", index=False)
+    snaps.to_csv("outputs/portfolio_rebalances.csv", index=False)
+    yr.to_csv("outputs/portfolio_yearly.csv", index=False)
 
 
 if __name__ == "__main__":

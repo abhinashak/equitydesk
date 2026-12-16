@@ -1,3 +1,7 @@
+tryout/
+.swing_cache/
+outputs/fasta/fasta_settings.json
+99d6070/
 .ipw_cache
 *.duckdb
 *.html
