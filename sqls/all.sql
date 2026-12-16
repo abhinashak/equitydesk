@@ -7,4 +7,4 @@
 .read sqls/candle.sql
 .read algo/fastai/sqls/call_trades.sql
 .read algo/fastai/sqls/prices_sma.sql
-.read algo/fastai/sqls/call_trades.sql
+.read algo/fastai/sqls/stockreco.sql

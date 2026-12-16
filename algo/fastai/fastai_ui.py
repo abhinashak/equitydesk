@@ -9,7 +9,7 @@ Mirrors the "PORTFOLIO MANAGEMENT" sheet of Swing_Trading.xlsx:
     RECOMMENDED PORTFOLIO HOLDINGS  recommended qty per symbol and the difference vs. Kite holdings
     HOLDINGS vs TARGET          filled qty / value per sleeve from st.session_state.all_holdings (Kite),
                                 plus manually entered PUT and CALL positions
-    ORDERS SUMMARY / DETAIL     from algo/fasta/momentum.py (portfolio_rebalances / portfolio_orders)
+    ORDERS SUMMARY / DETAIL     from algo/fastai/momentum.py (portfolio_rebalances / portfolio_orders)
     PUT  -10%                   display slot only (NIFTY spot x 65 qty); not backtested
     CALL +3.5%                  per-trade planner; signal dates from momentum.py's portfolio_orders.csv are passed to the
                                 call_trades('d1,d2,...') DuckDB macro (call_trades.sql)
@@ -22,11 +22,11 @@ Integrate in app.py:
 Where the numbers come from (same commands as you run by hand, PYTHONPATH=<project root>):
 
     METALIETF / NIFTYBEES / SILVERBEES / GOLDBEES / MODEFENCE
-        python algo/fasta/benchmark.py <SYMBOL>           -> yearly_performance.csv  (Strategy_pct)
+        python algo/fastai/benchmark.py <SYMBOL>           -> yearly_performance.csv  (Strategy_pct)
     BENCHMARK
         the NIFTY_pct column of the NIFTYBEES run above (NIFTYBEES buy & hold)
     MOMENTUM 40
-        python algo/fasta/momentum.py "^NSEI" --p_caps smallcap250 midcap150 nifty50 --p_top_n 40
+        python algo/fastai/momentum.py "^NSEI" --p_caps smallcap250 midcap150 nifty50 --p_top_n 40
                --p_sel_mode ensemble --p_ens_turnover 0.60 --p_mom_days 50 --p_mom_wt value
                                                          -> portfolio_yearly.csv, portfolio_orders.csv,
                                                             portfolio_rebalances.csv
@@ -118,7 +118,7 @@ DEFAULT_STATE = {
 }
 
 # DuckDB table macro  call_trades(dates_csv)  (same text as call_trades.sql).  The EXIT signal dates are read in
-# Python from the file written by algo/fasta/momentum.py and passed in as a comma-separated string, so the
+# Python from the file written by algo/fastai/momentum.py and passed in as a comma-separated string, so the
 # database never touches a CSV (no cwd problem).  Created automatically; you can also run call_trades.sql by hand.
 CALL_TRADES_MACRO_SQL = """
 CREATE OR REPLACE MACRO call_trades(dates_csv) AS TABLE
@@ -267,7 +267,7 @@ def _exec(sql: str) -> None:
 
 
 def _orders_file() -> Path | None:
-    """portfolio_orders.csv written by algo/fasta/momentum.py (project root), else the cached copy."""
+    """portfolio_orders.csv written by algo/fastai/momentum.py (project root), else the cached copy."""
     for f in (ROOT / "outputs/portfolio_orders.csv", CACHE / "momentum_orders.csv"):
         if f.exists():
             return f
@@ -334,7 +334,7 @@ def _strike(spot: float, otm: float) -> float:
 # ----------------------------------------------------------------------------
 def _run_script(script: str, args: tuple, cwd) -> None:
     env = {**os.environ, "PYTHONPATH": str(ROOT)}
-    p = subprocess.run([sys.executable, str(ROOT / "algo/fasta/" / script), *args],
+    p = subprocess.run([sys.executable, str(ROOT / "algo/fastai/" / script), *args],
                        cwd=str(cwd), env=env, capture_output=True, text=True, timeout=3 * 3600)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or p.stdout)[-1500:])
@@ -521,7 +521,7 @@ def _action(diff: float) -> str:
 
 def recommended_holdings(det: pd.DataFrame, model, cash: float, weights: dict, capital: float,
                          etf_close) -> pd.DataFrame:
-    """One row per symbol: recommended qty / value vs. what Kite holds.
+    """One row per symbol: recommended qty / value / % vs. what Kite holds.
     model = None (no orders file) leaves MOMENTUM 40 out, so its stocks are not shown as SELL."""
     det = det.assign(key=det.symbol.map(_norm_sym))
     rows = []
@@ -529,10 +529,22 @@ def recommended_holdings(det: pd.DataFrame, model, cash: float, weights: dict, c
     def add(sleeve, symbol, price, kite_qty, kite_val, rec_qty, rec_val):
         diff_qty = rec_qty - kite_qty
         diff_val = rec_val - kite_val
-        rows.append({"Sleeve": sleeve, "Symbol": symbol, "Price": price,
-                     "Kite qty": kite_qty, "Recommended qty": rec_qty, "Diff qty": diff_qty,
-                     "Action": _action(diff_val if pd.isna(diff_qty) else diff_qty),
-                     "Kite ₹": kite_val, "Recommended ₹": rec_val, "Diff ₹": diff_val})
+        kite_pct = (kite_val / capital * 100.0) if capital > 0 else 0.0
+        rec_pct = (rec_val / capital * 100.0) if capital > 0 else 0.0
+        rows.append({
+            "Sleeve": sleeve,
+            "Symbol": symbol,
+            "Price": price,
+            "Kite qty": kite_qty,
+            "Recommended qty": rec_qty,
+            "Diff qty": diff_qty,
+            "Action": _action(diff_val if pd.isna(diff_qty) else diff_qty),
+            "Kite ₹": kite_val,
+            "Recommended ₹": rec_val,
+            "Diff ₹": diff_val,
+            "Kite %": kite_pct,
+            "Recommended %": rec_pct,
+        })
 
     for sl in SLEEVES:
         d = det[det.sleeve == sl.key]
@@ -568,6 +580,67 @@ def recommended_holdings(det: pd.DataFrame, model, cash: float, weights: dict, c
                 float(held.qty.get(sym, 0)), float(held.value.get(sym, 0.0)),
                 float(np.floor(rec_val / px)) if px > 0 else 0.0, rec_val)
     return pd.DataFrame(rows)
+
+
+def _recommended(weights):
+    _section("RECOMMENDED PORTFOLIO HOLDINGS  (vs existing Kite holdings)")
+    capital = float(st.session_state.sw_capital)
+    det = _kite_holdings()
+    loaded = det is not None
+    if not loaded:
+        st.info("Kite holdings not loaded, so only the recommendation is shown. "
+                "Go to Setup and click 'Fetch Holdings' to see the difference.")
+        det = pd.DataFrame(columns=["sleeve", "symbol", "qty", "price", "value", "avg_cost"])
+
+    model, cash, as_of = None, 0.0, None
+    f = _orders_file()
+    if f is None:
+        st.warning("MOMENTUM 40 is left out: portfolio_orders.csv not found. Run its backtest.")
+    else:
+        try:
+            model, cash, as_of = model_portfolio(pd.read_csv(f))
+        except Exception as e:
+            st.warning(f"MOMENTUM 40 is left out: could not read {f.name} ({e})")
+
+    def etf_close(sym):
+        try:
+            return _last_close(sym)
+        except Exception:
+            return None
+
+    reco = recommended_holdings(det, model, cash, weights, capital, etf_close)
+
+    if model is not None:
+        st.caption(f"Momentum basket: {len(model)} stocks, rebuilt from orders up to {as_of:%d %b %Y}.")
+        f_sum = CACHE / "momentum_rebalances.csv"
+        if f_sum.exists():
+            r = pd.read_csv(f_sum, parse_dates=["date"]).sort_values("date", kind="stable")
+            if "n_positions" in r.columns and len(r) and int(r.n_positions.iloc[-1]) != len(model):
+                st.warning(f"The rebalance log says {int(r.n_positions.iloc[-1])} positions but the orders add up "
+                           f"to {len(model)}. Check the momentum list before trading on it.")
+
+    if loaded:
+        m = st.columns(3)
+        m[0].metric("To buy", inr(reco["Diff ₹"].clip(lower=0).sum()))
+        m[1].metric("To sell", inr(-reco["Diff ₹"].clip(upper=0).sum()))
+        m[2].metric("Symbols to change", int((reco.Action != "HOLD").sum()))
+        view = reco
+    else:
+        view = reco[["Sleeve", "Symbol", "Price", "Recommended qty", "Recommended ₹", "Recommended %"]]
+
+    sty = view.style
+    if loaded:
+        sty = _style_map(sty, lambda v: "color:#16a34a;font-weight:600" if v == "BUY"
+        else "color:#ef4444;font-weight:600" if v == "SELL" else "", ["Action"])
+    num = st.column_config.NumberColumn
+    st.dataframe(sty, hide_index=True, **_STRETCH, column_config={
+        "Price": num(format="%.2f"),
+        **{c: num(format="%d") for c in ("Kite qty", "Recommended qty", "Diff qty")},
+        **{c: num(format="%.0f") for c in ("Kite ₹", "Recommended ₹", "Diff ₹")},
+        **{c: num(format="%.2f%%") for c in ("Kite %", "Recommended %")},
+    })
+    st.caption("Diff = recommended − Kite. Momentum stocks you hold that are not in the basket show as SELL. "
+               "Stocks you do not hold are priced at their last price in the orders log, so check the live price.")
 
 
 def _build_snapshot(weights: dict, capital: float, det: pd.DataFrame | None) -> dict:
@@ -747,7 +820,7 @@ def _performance_header():
                 picked = st.multiselect("Sleeves", [s.label for s in SLEEVES],
                                         default=[s.label for s in SLEEVES], key="sw_run_pick")
         go = btn_col.button("⟳ Run backtests", **_STRETCH,
-                            help="Runs algo/fasta/benchmark.py / momentum.py and caches the yearly results. "
+                            help="Runs algo/fastai/benchmark.py / momentum.py and caches the yearly results. "
                                  "Momentum can take a while.")
         last = st.empty()
     if go:
