@@ -8,7 +8,7 @@ Mirrors the "PORTFOLIO MANAGEMENT" sheet of Swing_Trading.xlsx:
     PAST PERFORMANCE            year x sleeve table: PUT, CALL, COMBO, BENCHMARK
     RECOMMENDED PORTFOLIO       locked recommendation snapshot (date, initial vs current value) + REBALANCE NOW
     RECOMMENDED PORTFOLIO HOLDINGS  recommended qty per symbol and the difference vs. Kite holdings
-    HOLDINGS vs TARGET          filled qty / value per sleeve (Kite) plus manually entered PUT and CALL positions
+    HOLDINGS vs TARGET          filled qty / value per sleeve (Kite) (sleeves only)
     ORDERS SUMMARY / DETAIL     from algo/fastai/momentum.py (portfolio_rebalances / portfolio_orders)
     PUT  -10%                   display slot only (NIFTY spot x lot); not backtested
     CALL +3.5%                  per-trade planner; EXIT signal dates of momentum.py go to the call_trades() DuckDB macro
@@ -59,7 +59,6 @@ except Exception:
 ROOT = Path(__file__).resolve().parents[2]       # ui/components/<this file> -> project root
 CACHE = ROOT / ".swing_cache"
 OUT = ROOT / "outputs/fastai"            # OUT/latest = Refresh signals, OUT/backtest = Run backtests
-REFRESH_CAPITAL = 1_000_000
 STATE_FILE = CACHE / "state.json"
 SNAPSHOT_FILE = CACHE / "recommended_snapshot.json"
 
@@ -121,8 +120,6 @@ DEFAULT_STATE = {
     "sw_sym_GOLDBEES": "GOLDBEES, SBIGOLD, SGBSEP28VI-GB",
     "sw_sym_MODEFENCE": "MODEFENCE",
     **{f"sw_w_{s.key}": s.weight for s in SLEEVES},
-    "sw_put_pos": [],                 # option positions typed in by hand (HOLDINGS vs TARGET)
-    "sw_call_pos": [],
 }
 
 # DuckDB table macro call_trades(dates_csv) (same text as call_trades.sql). EXIT signal dates are read in Python
@@ -499,6 +496,44 @@ def _gain_text(x) -> str:
     return f"🟢 GAIN {inr(x, sign=True)}" if x > 0 else f"🔴 LOSS {inr(x)}" if x < 0 else "₹0"
 
 
+def _qty_held(s: Sleeve, v: dict) -> tuple[str, str]:
+    """-> (shares the strategy holds in the latest run, the same position sized to your sleeve allocation)."""
+    f = OUT / "latest" / s.key / "trades.csv"
+    if s.key == "MOMENTUM" or not f.exists():
+        return "—", "—"
+    t = pd.read_csv(f)
+    held = int(t.shares_after.iloc[-1]) if len(t) else 0
+    target = float(st.session_state.sw_capital) * float(st.session_state[f"sw_w_{s.key}"]) / 100
+    yours = int(target * v["expo_now"] // v["close"]) if v["close"] > 0 else 0
+    return ("— (refresh)" if _wrong_capital(s) else f"{held:,}"), f"{yours:,}"
+
+
+def _run_capital(s: Sleeve) -> float | None:
+    """Starting capital of the latest run, read from its output (works for terminal runs too)."""
+    f, col = ((_momentum_file("rebalances"), "value_before") if s.key == "MOMENTUM"
+              else (OUT / "latest" / s.key / "equity_curve.csv", "equity"))
+    if f is None or not f.exists():
+        return None
+    d = pd.read_csv(f, usecols=[col], nrows=1)
+    return float(d[col].iloc[0]) if len(d) else None
+
+
+def _wrong_capital(s: Sleeve) -> bool:
+    run = _run_capital(s)                        # 1% slack: momentum's first row can include a little interest
+    return run is not None and abs(run - _sleeve_capital(s)) > max(0.01 * _sleeve_capital(s), 1)
+
+
+def _strategy_cash(s: Sleeve) -> str:
+    """cash_after of the last trade in the latest run (interest earned since then is not included)."""
+    f = (_momentum_file("orders") if s.key == "MOMENTUM" else OUT / "latest" / s.key / "trades.csv")
+    if f is None or not f.exists():
+        return "—"
+    if _wrong_capital(s):
+        return f"— (run used {inr(_run_capital(s))}, refresh)"
+    t = pd.read_csv(f)
+    return inr(t.cash_after.iloc[-1]) if len(t) else "—"
+
+
 def _signal_rows(sigs: dict) -> pd.DataFrame:
     rows = []
     for s in SLEEVES:
@@ -508,6 +543,7 @@ def _signal_rows(sigs: dict) -> pd.DataFrame:
         sig = {"ENTRY": "🟢 ENTRY", "EXIT": "🔴 EXIT"}.get(v["status"], "— no action")
         last = f"{v['last_side']} on {v['last_date']:%d %b %Y}" if v["last_side"] else "—"
         res = _since_last_order(s, v)
+        model_qty, my_qty = _qty_held(s, v)
         rows.append({
             "Sleeve": s.label,
             "Basis": (f"{s.signal_table} signal → resizes the 40-stock book" if s.key == "MOMENTUM"
@@ -516,6 +552,9 @@ def _signal_rows(sigs: dict) -> pd.DataFrame:
             "Invested": f"{v['expo_now']:.0%} → {v['expo_after']:.0%}",
             "Close": f"{v['close']:,.2f}",
             "vs SMA50": f"{(v['close'] / v['sma50'] - 1) * 100:+.2f}%",
+            "Strategy qty": model_qty,
+            "Qty for your allocation": my_qty,
+            "Strategy cash": _strategy_cash(s),
             "Last order": (res[3] if res else None) or last,
             "Move since order": res[0] if res else "—",
             "Gain / Loss": _gain_text(res[1] if res else None),
@@ -535,7 +574,7 @@ def _todays_signals():
         refresh = st.button("↻ Refresh signals", key="sw_sig_refresh", **_STRETCH,
                             help="Re-runs momentum.py and every benchmark.py from 1 January, then reloads the screen.")
     if refresh:
-        _run_all(SLEEVES, "latest", f"{date.today().year}-01-01", capital=REFRESH_CAPITAL)
+        _run_all(SLEEVES, "latest", f"{date.today().year}-01-01")
 
     sigs, errs = {}, {}
     for s in SLEEVES:
@@ -547,6 +586,11 @@ def _todays_signals():
         st.warning("Signal unavailable for: " + "; ".join(f"{k} ({v[:120]})" for k, v in errs.items()))
     if not sigs:
         return
+
+    stale = [s.label for s in SLEEVES if _wrong_capital(s)]
+    if stale:
+        st.warning(f"Results for {', '.join(stale)} used a capital other than portfolio value × weight. "
+                   "Click **Refresh signals**.")
 
     as_of = max(v["as_of"] for v in sigs.values())
     live = [(s, sigs[s.key]) for s in SLEEVES if s.key in sigs and sigs[s.key]["status"] != "NONE"]
@@ -575,7 +619,7 @@ def _todays_signals():
     if table["_gain"].notna().any():
         st.metric("Gain / loss since each sleeve's last order", _gain_text(table["_gain"].sum()))
     render_dataframe_cards(table.drop(columns="_gain"), "Sleeve",
-                           ["Signal", "Invested", "Close", "vs SMA50", "Last order", "Move since order",
+                           ["Signal", "Invested", "Strategy qty", "Qty for your allocation", "Strategy cash", "Close", "vs SMA50", "Last order", "Move since order",
                             "Gain / Loss", "Order value"], subtitle_column="Basis")
     st.caption("Gain / loss: after a BUY a rise is a gain; after a SELL a fall is a gain (loss avoided). ETF sleeves "
                "are measured from the later of the last signal order and the latest monthly rebalance. MOMENTUM 40 "
@@ -588,26 +632,35 @@ def _todays_signals():
 # ----------------------------------------------------------------------------
 # backtest runners (same commands you run by hand)
 # ----------------------------------------------------------------------------
-def run_sleeve(s: Sleeve, kind: str, start: str, end: str | None = None, capital: float | None = None) -> None:
+def _sleeve_capital(s: Sleeve) -> int:
+    """Portfolio value x sleeve weight."""
+    return int(round(float(st.session_state.sw_capital) * float(st.session_state[f"sw_w_{s.key}"]) / 100))
+
+
+def run_sleeve(s: Sleeve, kind: str, start: str, end: str | None = None) -> None:
     """Run the script (cwd = project root) writing into OUT/<kind>/<sleeve>, and keep its printout."""
     out = OUT / kind / s.key
     out.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, str(ROOT / "algo/fastai" / s.script), *s.args, "--start", start, "--out_dir", str(out)]
-    cmd += (["--end", end] if end else []) + (["--capital", str(capital)] if capital else [])
+    capital = _sleeve_capital(s)
+    if capital <= 0:
+        raise ValueError("portfolio value x weight is 0, so there is nothing to run")
+    cmd += ["--capital", str(capital)] + (["--end", end] if end else [])
     p = subprocess.run(cmd, cwd=str(ROOT), env={**os.environ, "PYTHONPATH": str(ROOT)},
                        capture_output=True, text=True, timeout=3 * 3600)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or p.stdout)[-1500:])
-    (out / "report.txt").write_text(f"{s.label}: {start} to {end or 'latest'}\n{p.stdout}")
+    (out / "report.txt").write_text(f"{s.label}: {start} to {end or 'latest'}, capital {inr(capital)}\n{p.stdout}")
+    (out / "capital.txt").write_text(str(capital))
 
 
-def _run_all(sleeves, kind: str, start: str, end: str | None = None, capital: float | None = None) -> None:
+def _run_all(sleeves, kind: str, start: str, end: str | None = None) -> None:
     errs = []
     with st.status("Running…", expanded=True) as stt:
         for s in sleeves:
             stt.write(f"▶ {s.label}  ({s.script} {s.args[0]} from {start})")
             try:
-                run_sleeve(s, kind, start, end, capital)
+                run_sleeve(s, kind, start, end)
                 stt.write(f"✓ {s.label}")
             except Exception as e:                       # keep going; show what failed
                 errs.append(s.label)
@@ -1048,6 +1101,8 @@ def _recommended_snapshot(weights: dict):
     as_of = _momentum_model()[2]
     new_month = (snap is not None and as_of is not None
                  and (f"{as_of:%Y-%m-%d}" > str(snap.get("signal_as_of") or "") or snap.get("basis") != _run_basis()))
+    new_month = new_month or (snap is not None and (snap.get("capital") != float(st.session_state.sw_capital)
+                                                    or snap.get("weights") != weights))
     if rebalance_clicked or snap is None or new_month:
         snap = _build_snapshot(weights, float(st.session_state.sw_capital), det)
         _write_json(SNAPSHOT_FILE, snap, 2)
@@ -1130,52 +1185,12 @@ def _recommended(weights):
                "Stocks you do not hold are priced at their last price in the orders log, so check the live price.")
 
 
-OPTION_COLS = ["Strike", "Expiry", "Qty", "Premium/unit"]
-
-
-def _option_positions(kind: str, suffix: str) -> pd.DataFrame:
-    """Hand-edited option positions; saved in state.json."""
-    state_key, base_key, ed_key = f"sw_{kind.lower()}_pos", f"sw_{kind.lower()}_base", f"sw_{kind.lower()}_editor"
-    if ed_key not in st.session_state or base_key not in st.session_state:   # new widget: rebuild the editor's base
-        base = pd.DataFrame(st.session_state[state_key], columns=OPTION_COLS)
-        base = base.astype({"Strike": float, "Qty": float, "Premium/unit": float})
-        base["Expiry"] = base.Expiry.fillna("").astype(str)
-        st.session_state[base_key] = base
-    num = st.column_config.NumberColumn
-    st.markdown(f"**{kind} positions**")
-    ed = st.data_editor(st.session_state[base_key], num_rows="dynamic", hide_index=True, key=ed_key, **_STRETCH,
-                        column_config={
-                            "Strike": num(f"Strike {suffix}", min_value=0.0, step=50.0, format="%.0f"),
-                            "Expiry": st.column_config.TextColumn("Expiry", help="e.g. 2026-12-29"),
-                            "Qty": num("Qty", min_value=0.0, step=1.0, format="%d"),
-                            "Premium/unit": num("Premium/unit ₹", min_value=0.0, step=0.05, format="%.2f"),
-                        })
-    st.session_state[state_key] = ed.astype(object).where(ed.notna(), None).to_dict("records")
-    return ed
-
-
-def _holdings_fill(weights, put_w, call_w):
+def _holdings_fill(weights):
     _section("HOLDINGS vs TARGET  (filled quantity from Kite)")
-    capital = float(st.session_state.sw_capital)
-    top = st.container()                        # summary sits above the editors but includes their totals
-
-    options = []
-    for col, (kind, suffix, label, w) in zip(st.columns(2), (("PUT", "PE", "PUT -10%", put_w),
-                                                             ("CALL", "CE", "CALL +3.5%", call_w))):
-        with col:
-            ed = _option_positions(kind, suffix)
-        paid = float((pd.to_numeric(ed.Qty, errors="coerce") * pd.to_numeric(ed["Premium/unit"], errors="coerce")).sum())
-        held = " · ".join(f"{r.Strike:,.0f} {suffix} × {r.Qty:,.0f}" for r in ed.itertuples()
-                          if pd.notna(r.Strike) and pd.notna(r.Qty)) or "— none —"
-        target = capital * w / 100
-        options.append({"Sleeve": label, "Holding": held, "Value ₹": paid, "Target ₹": target,
-                        "Filled %": paid / target * 100 if target else np.nan, "Remaining ₹": target - paid,
-                        "Qty to buy": np.nan})
-    with top:
-        _sleeve_fill(weights, options, capital)
+    _sleeve_fill(weights, float(st.session_state.sw_capital))
 
 
-def _sleeve_fill(weights, options, capital):
+def _sleeve_fill(weights, capital):
     det = _kite_holdings()
     if det is None:
         st.info("Holdings not loaded. Go to Setup and click 'Fetch Holdings'.")
@@ -1208,7 +1223,7 @@ def _sleeve_fill(weights, options, capital):
                 row["Qty to buy"] = float(np.floor((target - value) / pr.price.iloc[0]))
                 row["Holding"] += f"   (buy {prim})"
         rows.append(row)
-    summ = pd.DataFrame(rows + options)
+    summ = pd.DataFrame(rows)
 
     tot_v, tot_t = summ["Value ₹"].sum(), summ["Target ₹"].sum()
     m = st.columns(4)
@@ -1222,8 +1237,7 @@ def _sleeve_fill(weights, options, capital):
                "Qty to buy": st.column_config.NumberColumn(
                    format="%d", help="Remaining ₹ / last price of the first symbol of the sleeve")})
     st.caption("Negative remaining = the sleeve is above target. Qty to buy is for the first symbol of each "
-               "single-ETF sleeve; the momentum basket is bought through the order list below. "
-               "PUT / CALL value = premium paid (qty × premium), and their budgets are on top of the sleeve weights.")
+               "single-ETF sleeve; the momentum basket is bought through the order list below.")
 
     if st.toggle("Holding detail (per symbol, per account)", key="sw_show_detail"):
         pick = st.multiselect("Sleeve", list(LABEL.values()), default=list(LABEL.values()), key="sw_hold_pick")
@@ -1324,9 +1338,49 @@ def _orders():
                        file_name=f"orders_{pick}.csv", mime="text/csv")
 
 
+PUT_SLEEVES = ("METALIETF", "NIFTYBEES", "MOMENTUM", "MODEFENCE")     # hedge what is invested
+CALL_SLEEVES = ("METALIETF", "NIFTYBEES", "MOMENTUM")                 # replace what was exited to cash
+
+
+def _exposure_split(keys, key: str) -> pd.DataFrame:
+    """Sleeve allocation split into invested / cash by the strategy's current exposure. Shows the table."""
+    rows, missing = [], []
+    for sl in (x for x in SLEEVES if x.key in keys):
+        try:
+            expo = min(max(float(_sleeve_signal(sl)["expo_now"]), 0.0), 1.0)
+        except Exception:
+            missing.append(sl.label)
+            continue
+        alloc = _sleeve_capital(sl)
+        rows.append({"Sleeve": sl.label, "Allocation ₹": alloc, "Invested %": expo * 100,
+                     "Invested ₹": alloc * expo, "Cash ₹": alloc * (1 - expo)})
+    if missing:
+        st.warning(f"No signal for {', '.join(missing)}, so the total below leaves it out.")
+    df = pd.DataFrame(rows, columns=["Sleeve", "Allocation ₹", "Invested %", "Invested ₹", "Cash ₹"])
+    _show(df, {"Allocation ₹": "%.0f", "Invested %": "%.0f%%", "Invested ₹": "%.0f", "Cash ₹": "%.0f"},
+          key=key, filters=False)
+    return df
+
+
+def _lots(amount: float, spot: float, lot: int) -> tuple[float, int]:
+    """(exact lots for `amount` of NIFTY, nearest whole lots)."""
+    exact = amount / (spot * lot)
+    return exact, int(exact + 0.5)
+
+
+def _lot_note(amount: float, spot: float, lot: int) -> None:
+    exact, whole = _lots(amount, spot, lot)
+    if amount > 0 and whole == 0:
+        st.warning(f"{inr(amount)} is only {exact:.2f} of a lot. One lot is {inr(spot * lot)} of NIFTY, "
+                   f"{spot * lot / amount:.1f}× the amount.")
+    elif amount > 0:
+        st.caption(f"Exact size {exact:.2f} lots; {whole} lot(s) cover {whole * spot * lot / amount:.0%}.")
+
+
 def _put_slot(put_w):
     _section("PUT -10%  (insurance — slot only)")
     capital, lot = float(st.session_state.sw_capital), int(st.session_state.sw_lot)
+    invested = float(_exposure_split(PUT_SLEEVES, "sw_tbl_put_split")["Invested ₹"].sum())
     try:
         d, spot = _nifty_spot()
     except Exception as e:
@@ -1335,29 +1389,16 @@ def _put_slot(put_w):
     if spot is None:
         return
     otm = float(st.session_state.sw_put_otm)
+    lots = _lots(invested, spot, lot)[1]
     c = st.columns(5)
-    c[0].metric(f"NIFTY ({d:%d %b %Y})", f"{spot:,.2f}")
-    c[1].metric(f"Strike (−{otm:g}%)", f"{_strike(spot, -otm):,.0f} PE")
-    c[2].metric("Quantity", f"{lot}", help="1 lot")
-    c[3].metric(f"Notional ({lot} × NIFTY)", inr(spot * lot))
+    c[0].metric("Invested amount to hedge", inr(invested))
+    c[1].metric(f"Strike (−{otm:g}%)", f"{_strike(spot, -otm):,.0f} PE", help=f"NIFTY {spot:,.2f} on {d:%d %b %Y}")
+    c[2].metric("Lots to buy", f"{lots}", help=f"{lots * lot} qty")
+    c[3].metric("NIFTY value covered", inr(lots * lot * spot))
     c[4].metric(f"Premium budget ({put_w:g}%)", inr(capital * put_w / 100))
-    st.caption("Bought manually as insurance — not backtested; PAST PERFORMANCE assumes the premium is lost (−100%).")
-
-
-def _open_call_cards(open_: pd.DataFrame) -> pd.DataFrame:
-    """One row per open call trade, shaped for render_dataframe_cards."""
-    rows = []
-    for _, r in open_.sort_values("entry_date", ascending=False).iterrows():
-        if pd.isna(r.nifty_close):
-            trade, pay = "NIFTY close for this date is missing in benchmark_prices", "—"
-        else:
-            trade = f"BUY {int(r.lots)} lot{'s' if r.lots > 1 else ''} ({int(r.qty)} qty) NIFTY {r.strike:,.0f} CE"
-            pay = f"₹{r.prem_unit:,.0f}"
-        rows.append({"Trade": trade,
-                     "Signal": f"Signal {r.entry_date:%d %b %Y} · NIFTY {r.nifty_close:,.2f} · NIFTYBEES {r.entry_close:,.2f}",
-                     "Pay up to / unit": pay, "Premium": inr(r.prem_rs),
-                     "Hold till": f"{'≈ ' if r.expiry_est else ''}{r.expiry:%d %b %Y} ({CALL_HOLD_DAYS} trading days)"})
-    return pd.DataFrame(rows)
+    _lot_note(invested, spot, lot)
+    st.caption("Invested = sleeve allocation × the strategy's invested %. Gold, silver and cash are excluded. "
+               "Bought manually; PAST PERFORMANCE assumes the premium is lost (−100%).")
 
 
 def _call_planner(call_w):
@@ -1368,10 +1409,12 @@ def _call_planner(call_w):
         p1.number_input("Lot size (qty)", 1, 1000, step=1, key="sw_lot")
         p2.number_input("Strike above spot %", 0.0, 20.0, step=0.5, key="sw_otm")
         p3.number_input("Premium % of spot", 0.0, 5.0, step=0.05, format="%.2f", key="sw_prem")
-        p4.number_input("Notional per trade (₹, 0 = portfolio value)", 0.0, step=100_000.0, format="%.0f",
+        p4.number_input("CALL value (₹, 0 = cash from exits)", 0.0, step=100_000.0, format="%.0f",
                         key="sw_call_notional")
     lot, otm, prem = int(st.session_state.sw_lot), float(st.session_state.sw_otm), float(st.session_state.sw_prem)
-    notional = float(st.session_state.sw_call_notional) or capital
+    cash = float(_exposure_split(CALL_SLEEVES, "sw_tbl_call_split")["Cash ₹"].sum())
+    value = float(st.session_state.sw_call_notional) or cash
+    notional = float(st.session_state.sw_call_notional) or capital      # sizes the history table below
 
     d = spot = strike_now = None
     try:
@@ -1380,13 +1423,16 @@ def _call_planner(call_w):
         st.warning(f"Could not read NIFTY spot from benchmark_prices: {e}")
     if spot is not None:
         strike_now = _strike(spot, otm)
-        lots_now = max(round(notional / (spot * lot)), 1)
+        lots_now = _lots(value, spot, lot)[1]
         c = st.columns(5)
-        c[0].metric(f"NIFTY ({d:%d %b %Y})", f"{spot:,.2f}")
-        c[1].metric(f"Strike (+{otm:g}%)", f"{strike_now:,.0f} CE")
-        c[2].metric("Quantity", f"{lots_now * lot}", help=f"{lots_now} lot(s), from the notional per trade")
-        c[3].metric("Notional (qty × NIFTY)", inr(spot * lots_now * lot))
+        c[0].metric("Cash from exits" if value == cash else "CALL value", inr(value))
+        c[1].metric(f"Strike (+{otm:g}%)", f"{strike_now:,.0f} CE", help=f"NIFTY {spot:,.2f} on {d:%d %b %Y}")
+        c[2].metric("Lots to buy", f"{lots_now}", help=f"{lots_now * lot} qty")
+        c[3].metric("Estimated premium", inr(lots_now * lot * spot * prem / 100))
         c[4].metric(f"Premium budget ({call_w:g}%)", inr(capital * call_w / 100))
+        if value <= 0:
+            st.info("Nothing has been exited to cash, so there is no CALL to buy.")
+        _lot_note(value, spot, lot)
 
     try:
         raw = _call_trades_raw()
@@ -1402,18 +1448,6 @@ def _call_planner(call_w):
     if strike_now is not None:                      # open trades: strike off the latest NIFTY, like the PUT
         df.loc[df.status == "OPEN", "strike"] = strike_now
     open_ = df[df.status == "OPEN"]
-
-    m = st.columns(4)
-    m[0].metric("Open call trades", len(open_))
-    m[1].metric("Premium for open trades", inr(open_.prem_rs.sum()))
-    m[2].metric(f"Call budget ({call_w:g}%)", inr(capital * call_w / 100))
-    m[3].metric("Notional per trade", inr(notional))
-
-    if open_.empty:
-        st.caption("No open call signal right now.")
-    else:
-        render_dataframe_cards(_open_call_cards(open_), "Trade", ["Pay up to / unit", "Premium", "Hold till"],
-                               subtitle_column="Signal")
 
     st.markdown("**All call trades**")
     t = (open_ if st.checkbox("Open only", value=False, key="sw_call_open") else df).sort_values(
@@ -1447,14 +1481,14 @@ def render():
     st.markdown('<div class="eet-sub">Today\'s ENTRY / EXIT signals, target portfolio, past performance, '
                 'recommended holdings, momentum orders and the call / put overlay.</div>', unsafe_allow_html=True)
 
-    _todays_signals()
     _controls()
     weights, put_w, call_w = _target_portfolio()
+    _todays_signals()
     _performance_header()
     _past_performance(weights, put_w, call_w, _call_series("backtest"))   # CALL yearly total feeds the CALL column
     _recommended_snapshot(weights)
     _recommended(weights)
-    _holdings_fill(weights, put_w, call_w)
+    _holdings_fill(weights)
     _orders()
     _put_slot(put_w)
     _call_planner(call_w)
