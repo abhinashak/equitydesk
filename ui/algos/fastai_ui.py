@@ -394,6 +394,19 @@ def _sleeve_signal(s: Sleeve) -> dict:
     return benchmark.latest_signal(s.signal_table, s.clean_prices)
 
 
+def _sleeve_target_exposure(s: Sleeve) -> float:
+    """Target exposure fraction [0..1] for non-momentum sleeves from their signal (`expo_after`).
+    Defaults to 1.0 if a signal is unavailable so normal target sizing still works."""
+    if s.key == "MOMENTUM":
+        return 1.0
+    try:
+        v = _sleeve_signal(s)
+        raw_expo = v.get("expo_after", v.get("expo_now", 1.0))
+        return min(max(float(raw_expo), 0.0), 1.0)
+    except Exception:
+        return 1.0
+
+
 def _bdays_stale(as_of: pd.Timestamp) -> bool:
     """True when the newest price bar is more than one business day behind today (holidays can false-alarm)."""
     return int(np.busday_count(as_of.date(), date.today())) > 1
@@ -846,6 +859,8 @@ def _action(diff: float) -> str:
 
 def recommended_holdings(det: pd.DataFrame, model, cash: float, weights: dict, capital: float) -> pd.DataFrame:
     """One row per symbol: recommended qty / value / % vs. what Kite holds.
+    Non-MOMENTUM sleeves scale target allocation by their signal's target exposure (`expo_after`),
+    so a 0% invested signal keeps recommended position size at 0 (cash).
     model = None (no orders file) leaves MOMENTUM 40 out, so its stocks are not shown as SELL."""
     det = det.assign(key=det.symbol.map(_norm_sym))
     rows = []
@@ -863,15 +878,19 @@ def recommended_holdings(det: pd.DataFrame, model, cash: float, weights: dict, c
 
     for sl in SLEEVES:
         d = det[det.sleeve == sl.key]
-        target = capital * weights[sl.key] / 100
+        base_target = capital * weights[sl.key] / 100
         if sl.key != "MOMENTUM":
+            expo = _sleeve_target_exposure(sl)
+            target = base_target * expo
             names = [x.upper() for x in _sym_list(st.session_state.get(f"sw_sym_{sl.key}", ""))]
             prim = names[0] if names else sl.key
             mine = d[d.key == _norm_sym(prim)]
             qty, value = float(mine.qty.sum()), float(d.value.sum())    # value includes the other symbols
             price = float(mine.price.max()) if len(mine) else _last_close(_norm_sym(prim))
             if price and price > 0:
-                rec_qty = qty + max(float(np.trunc((target - value) / price)), -qty)   # never sell more than held
+                rec_qty = max(float(np.trunc(target / price)), 0.0) if expo <= 0 else (
+                        qty + max(float(np.trunc((target - value) / price)), -qty)
+                )
             else:
                 price, rec_qty = np.nan, np.nan
             others = sorted(set(d.symbol[d.key != _norm_sym(prim)]))
@@ -886,7 +905,7 @@ def recommended_holdings(det: pd.DataFrame, model, cash: float, weights: dict, c
         total = model_val.sum() + cash                                   # keeps the model's cash share in cash
         for sym in sorted(set(model.index) | set(held.index)):
             px = float(price[sym]) if sym in price.index else float(held.price[sym])
-            rec_val = target * model_val.get(sym, 0.0) / total if total > 0 else 0.0
+            rec_val = base_target * model_val.get(sym, 0.0) / total if total > 0 else 0.0
             add(sl.label, sym, px, float(held.qty.get(sym, 0)), float(held.value.get(sym, 0.0)),
                 float(np.floor(rec_val / px)) if px > 0 else 0.0, rec_val)
     return pd.DataFrame(rows)
@@ -1146,7 +1165,7 @@ def _recommended_snapshot(weights: dict):
                        "falling back to the latest close in benchmark_prices.")
 
 
-def _recommended(weights):
+def _recommended(weights) -> pd.DataFrame:
     _section("RECOMMENDED PORTFOLIO HOLDINGS  (vs existing Kite holdings)")
     capital = float(st.session_state.sw_capital)
     det = _kite_holdings()
@@ -1181,16 +1200,17 @@ def _recommended(weights):
     _show(view, {"Price": "%.2f", **dict.fromkeys(("Kite qty", "Recommended qty", "Diff qty"), "%d"),
                  **dict.fromkeys(("Kite ₹", "Recommended ₹", "Diff ₹"), "%.0f"),
                  **dict.fromkeys(("Kite %", "Recommended %"), "%.2f%%")}, side=("Action",) if loaded else (), key="sw_tbl_reco")
-    st.caption("Diff = recommended − Kite. Momentum stocks you hold that are not in the basket show as SELL. "
-               "Stocks you do not hold are priced at their last price in the orders log, so check the live price.")
+    st.caption("Diff = recommended − Kite. ETF sleeves scale target allocation by their signal's target exposure "
+               "(0% invested signal = stay in cash). Momentum stocks you hold that are not in the basket show as SELL.")
+    return reco
 
 
-def _holdings_fill(weights):
+def _holdings_fill(weights, reco: pd.DataFrame | None = None):
     _section("HOLDINGS vs TARGET  (filled quantity from Kite)")
-    _sleeve_fill(weights, float(st.session_state.sw_capital))
+    _sleeve_fill(weights, float(st.session_state.sw_capital), reco=reco)
 
 
-def _sleeve_fill(weights, capital):
+def _sleeve_fill(weights, capital, reco: pd.DataFrame | None = None):
     det = _kite_holdings()
     if det is None:
         st.info("Holdings not loaded. Go to Setup and click 'Fetch Holdings'.")
@@ -1206,21 +1226,33 @@ def _sleeve_fill(weights, capital):
         st.warning("No holdings with quantity found.")
         return
 
+    if reco is None:
+        model, cash, _, _ = _momentum_model()
+        reco = recommended_holdings(det, model, cash, weights, capital)
+
     rows = []
     for sl in SLEEVES:
         d = det[det.sleeve == sl.key]
+        r_sl = reco[reco["Sleeve"] == sl.label] if (reco is not None and not reco.empty) else pd.DataFrame()
+        has_reco = not r_sl.empty
+        rec_qty = float(r_sl["Recommended qty"].dropna().sum()) if has_reco and r_sl["Recommended qty"].notna().any() else np.nan
+        kite_qty = float(r_sl["Kite qty"].dropna().sum()) if has_reco and r_sl["Kite qty"].notna().any() else float(d.qty.sum())
+        rec_val = float(r_sl["Recommended ₹"].sum()) if has_reco else capital * weights[sl.key] / 100
+        kite_val = float(r_sl["Kite ₹"].sum()) if has_reco else float(d.value.sum())
+
         value, target = float(d.value.sum()), capital * weights[sl.key] / 100
+        rem_rs = (rec_val - kite_val) if has_reco else (target - value)
+        qty_to_buy = max(rec_qty - kite_qty, 0.0) if (has_reco and pd.notna(rec_qty)) else np.nan
+
         row = {"Sleeve": sl.label, "Holding": "", "Value ₹": value, "Target ₹": target,
-               "Filled %": value / target * 100 if target else np.nan, "Remaining ₹": target - value,
-               "Qty to buy": np.nan}
+               "Filled %": value / target * 100 if target else np.nan, "Remaining ₹": rem_rs,
+               "Qty to buy": qty_to_buy}
         if sl.key == "MOMENTUM":
             row["Holding"] = f"{len(d)} stocks"
         else:
             row["Holding"] = " · ".join(f"{r.symbol} {r.qty:,.0f}" for r in d.itertuples()) or "— none —"
             prim = (_sym_list(st.session_state.get(f"sw_sym_{sl.key}", "")) or [""])[0]
-            pr = det[(det.symbol.map(_norm_sym) == _norm_sym(prim)) & (det.price > 0)]
-            if len(pr) and target - value > 0:
-                row["Qty to buy"] = float(np.floor((target - value) / pr.price.iloc[0]))
+            if pd.notna(qty_to_buy) and qty_to_buy > 0 and prim:
                 row["Holding"] += f"   (buy {prim})"
         rows.append(row)
     summ = pd.DataFrame(rows)
@@ -1235,9 +1267,9 @@ def _sleeve_fill(weights, capital):
     _show(summ, key="sw_tbl_fill", fmt={"Value ₹": "%.0f", "Target ₹": "%.0f", "Remaining ₹": "%.0f"},
           cfg={"Filled %": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
                "Qty to buy": st.column_config.NumberColumn(
-                   format="%d", help="Remaining ₹ / last price of the first symbol of the sleeve")})
-    st.caption("Negative remaining = the sleeve is above target. Qty to buy is for the first symbol of each "
-               "single-ETF sleeve; the momentum basket is bought through the order list below.")
+                   format="%d", help="max(Recommended qty − Kite qty, 0) from RECOMMENDED PORTFOLIO HOLDINGS")})
+    st.caption("Remaining ₹ = Recommended ₹ − Kite ₹ (negative = above recommended target). "
+               "Qty to buy = max(Recommended qty − Kite qty, 0) from RECOMMENDED PORTFOLIO HOLDINGS.")
 
     if st.toggle("Holding detail (per symbol, per account)", key="sw_show_detail"):
         pick = st.multiselect("Sleeve", list(LABEL.values()), default=list(LABEL.values()), key="sw_hold_pick")
@@ -1487,8 +1519,8 @@ def render():
     _performance_header()
     _past_performance(weights, put_w, call_w, _call_series("backtest"))   # CALL yearly total feeds the CALL column
     _recommended_snapshot(weights)
-    _recommended(weights)
-    _holdings_fill(weights)
+    reco = _recommended(weights)
+    _holdings_fill(weights, reco=reco)
     _orders()
     _put_slot(put_w)
     _call_planner(call_w)

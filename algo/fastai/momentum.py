@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """
+DEPLOYED IN PROD
 PYTHONPATH=. python promotion/momentum.py NIFTYBEES --p_caps nifty50 --p_top_n 44 --p_sel_mode ensemble --p_ens_turnover 0.80 --p_mom_days 50 --p_mom_wt value
 momentum stock portfolio.
 
