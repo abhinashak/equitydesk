@@ -27,7 +27,9 @@ CASH   : earns 6.5 % p.a., accrued daily on calendar days (compounded daily).
 COSTS  : STT 0.11 % on BUY and on SELL turnover, plus Rs 20 platform fee per SELL order.
 BENCH  : NIFTYBEES buy & hold (same start, same capital, same one-time buy cost).
 """
-import sys
+import argparse
+import json
+import os
 import numpy as np
 import pandas as pd
 from utils.db_utils import get_connection
@@ -80,7 +82,7 @@ ZONE_BUY = True            # False -> never re-buy inside the zone; wait for clo
 ZONE_RISE_DAYS = 0         # >0 -> zone buy needs sma21 > sma21 from this many days ago (turning up)
 MIN_HOLD_DAYS = 8          # >0 -> no sells until this many trading days after the last buy
 FAST_REENTRY = True        # True -> after a FULL exit (flag armed, close < sma21 < sma50) re-buy as soon as
-                           #         close > sma7 > sma14 (short-term turn up); best combined with REANCHOR
+#         close > sma7 > sma14 (short-term turn up); best combined with REANCHOR
 COOLOFF_ZONE = False          # True: cool-off also applies to buys in the sma21<close<sma50 zone
 # OPEN-FILL LIMIT: with EXEC="open" orders are LIMIT orders anchored to the previous close:
 # BUY limit = prev close * (1+L%), SELL limit = prev close * (1-L%). If the open is worse than the
@@ -92,7 +94,8 @@ RF           = CASH_RATE      # risk-free used for Jensen alpha
 # ---------------------------------------------------------------------------
 
 
-def backtest(df):
+def backtest(df, with_pending=False):
+    """with_pending=True also returns the order decided on the LAST bar's close (executes next open)."""
     df = df.reset_index(drop=True)
     n = len(df)
     cash, sh = CAPITAL, 0
@@ -198,7 +201,8 @@ def backtest(df):
     out["equity"] = eq
     out["shares"] = shares
     out["above50"] = (df.c > df.sma50).values
-    return out, pd.DataFrame(trades, columns=["date", "side", "qty", "price", "cost", "cash_after", "shares_after"])
+    tr = pd.DataFrame(trades, columns=["date", "side", "qty", "price", "cost", "cash_after", "shares_after"])
+    return (out, tr, pending) if with_pending else (out, tr)
 
 
 def ladder(fall, falls, cums):
@@ -423,25 +427,95 @@ def clean_prices(df, ref=None, idx=None, gap_pct=CLEAN_GAP_PCT, tol_pct=0.5, ver
     return df
 
 
+def load_frame(con, table, clean=False):
+    """Price/SMA frame for <table> from the BENCHMARK() macro (same loading as main())."""
+    safe_sym = str(table).replace("'", "''")
+    cur = con.execute(f"SELECT * FROM BENCHMARK('{safe_sym}')")
+    try:
+        df = pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])
+    finally:
+        cur.close()
+    df["d"] = pd.to_datetime(df["d"])
+    df = df.sort_values("d").reset_index(drop=True)
+    if clean:
+        df = clean_prices(df, load_reference(con, table), load_index(con, table))
+    return df
+
+
+def latest_signal(table, clean=False):
+    """Is there an ENTRY or EXIT to act on at the next open?
+
+    Signals are decided on a bar's close and executed at the next open, so the order queued on the
+    last bar is the one to place now.  Returns a dict:
+        status  ENTRY | EXIT | NONE       as_of  date of the last bar
+        expo_now / expo_after             fraction of the sleeve invested now / after the order
+        close, sma50, last_side, last_date (last executed trade)
+    """
+    con = get_connection()
+    try:
+        df = load_frame(con, table, clean)
+    finally:
+        con.close()
+    return signal_from(df, table)
+
+
+def signal_from(df, table):
+    """latest_signal() for an already loaded (and date-filtered) frame."""
+    res, trades, pending = backtest(df, with_pending=True)
+    last, eq = res.iloc[-1], float(res.equity.iloc[-1])
+    sh, px = float(last.shares), float(last.c)
+    expo_now = sh * px / eq if eq else 0.0
+    status, expo_after, qty = "NONE", expo_now, 0
+    if pending and EXEC == "open":
+        qty = int(pending[1]) if pending[0] == "SELL" else 0
+        if pending[0] == "BUY":
+            status = "ENTRY"
+            cap = pending[1] if len(pending) > 1 else None
+            expo_after = 1.0 if cap is None else max(expo_now, float(cap))
+        else:
+            status, expo_after = "EXIT", max(sh - qty, 0.0) * px / eq
+    tl = trades.iloc[-1] if len(trades) else None
+    return dict(table=table, status=status, as_of=pd.Timestamp(last.d), close=px,
+                sma50=float(df.sma50.iloc[-1]), expo_now=expo_now, expo_after=expo_after, qty=qty,
+                last_side=None if tl is None else tl.side,
+                last_date=None if tl is None else pd.Timestamp(tl.date))
+
+
 def max_dd(s):
     return (s / s.cummax() - 1).min()
 
 
-def main(table):
+def write_signal(df, table, out_dir):
+    with open(os.path.join(out_dir, "signal.json"), "w") as f:
+        json.dump(signal_from(df, table), f, default=str)
+
+
+def main():
+    global CAPITAL
+    ap = argparse.ArgumentParser()
+    ap.add_argument("table", nargs="?", default="NIFTYBEES")
+    ap.add_argument("--capital", type=float, default=CAPITAL)
+    ap.add_argument("--start")
+    ap.add_argument("--end")
+    ap.add_argument("--out_dir", help="default: outputs/fastai/latest/<table>")
+    ap.add_argument("--clean", action="store_true")
+    ap.add_argument("--no_clean", action="store_true")
+    a = ap.parse_args()
+    table, CAPITAL = a.table, a.capital
+    out_dir = a.out_dir or os.path.join("outputs/fastai/latest", table)
+    os.makedirs(out_dir, exist_ok=True)
+
     con = get_connection()
     try:
-        safe_sym = str(table).replace("'", "''")
-        cur = con.execute(f"SELECT * FROM BENCHMARK('{safe_sym}')")
-        try:
-            df = pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])
-        finally:
-            cur.close()
-        df["d"] = pd.to_datetime(df["d"])
-        df = df.sort_values("d").reset_index(drop=True)
-        if "--clean" in sys.argv and "--no_clean" not in sys.argv:
-            df = clean_prices(df, load_reference(con, table), load_index(con, table))
+        df = load_frame(con, table, clean=a.clean and not a.no_clean)
     finally:
         con.close()
+    if a.start:
+        df = df[df.d >= a.start]
+    if a.end:
+        df = df[df.d <= a.end]
+    if len(df) < 2:
+        raise SystemExit(f"{table}: fewer than 2 price bars between {a.start} and {a.end}")
     res, trades = backtest(df)
 
     # benchmark: buy & hold at first execution price
@@ -497,9 +571,10 @@ def main(table):
           f"({(ab.expo>=.99).mean():.1%}) | min exposure {ab.expo.min():.1%} | avg {ab.expo.mean():.1%}")
     print(f"  CHECK sells executed on days that closed above SMA50: {len(sells_above)}")
 
-    yr.to_csv("outputs/yearly_performance.csv", index=False)
-    trades.to_csv("outputs/trades.csv", index=False)
-    res.to_csv("outputs/equity_curve.csv", index=False)
+    yr.to_csv(f"{out_dir}/yearly_performance.csv", index=False)
+    trades.to_csv(f"{out_dir}/trades.csv", index=False)
+    write_signal(df, table, out_dir)
+    res.to_csv(f"{out_dir}/equity_curve.csv", index=False)
 
     try:
         import matplotlib
@@ -512,10 +587,10 @@ def main(table):
         ax[1].fill_between(res.d, (res.equity / res.equity.cummax() - 1) * 100, alpha=.5, label="Strategy DD")
         ax[1].plot(res.d, (res.bench / res.bench.cummax() - 1) * 100, color="C1", lw=1, label="NIFTY DD")
         ax[1].set_ylabel("Drawdown %"); ax[1].legend(); ax[1].grid(alpha=.3)
-        plt.tight_layout(); plt.savefig("performance.png", dpi=130)
+        plt.tight_layout(); plt.savefig(f"{out_dir}/performance.png", dpi=130)
     except ImportError:
         pass
 
 
 if __name__ == "__main__":
-    main(next((x for x in sys.argv[1:] if not x.startswith("--")), "NIFTYBEES"))
+    main()

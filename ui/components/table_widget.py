@@ -148,16 +148,17 @@ def _highlight_portfolio(df: pd.DataFrame, portfolio_set: set[str]):
 
 
 def table_widget(
-    data: str | pd.DataFrame,
-    *,
-    key: str = "table",
-    height: int | None = 420,
-    max_rows: int | None = None,
-    portfolio_syms: list[str] | None = None,
-    highlight_portfolio: bool = True,
-    show_filters: bool = True,
-    hide_index: bool = True,
-    column_config: dict | None = None,
+        data: str | pd.DataFrame,
+        *,
+        key: str = "table",
+        height: int | None = 420,
+        max_rows: int | None = None,
+        portfolio_syms: list[str] | None = None,
+        highlight_portfolio: bool = True,
+        show_filters: bool = True,
+        hide_index: bool = True,
+        column_config: dict | None = None,
+        style=None,
 ) -> pd.DataFrame:
     """
     Display a sortable, filterable table.
@@ -182,6 +183,8 @@ def table_widget(
         Hide the DataFrame index.
     column_config:
         Optional `st.column_config` mapping (labels, number formats, progress bars …).
+    style:
+        Optional function that takes a pandas Styler and returns it (cell colouring).
 
     Returns
     -------
@@ -239,11 +242,16 @@ def table_widget(
 
             display_df = _highlight_portfolio(display_df, portfolio_set)
 
+    if style is not None:
+        display_df = style(display_df.style if isinstance(display_df, pd.DataFrame) else display_df)
+
     # st.dataframe provides interactive column sorting.
     df_kwargs = {"height": height} if height is not None else {}   # omit -> Streamlit's default sizing
+    new_api = tuple(int(x) for x in st.__version__.split(".")[:2]) >= (1, 50)
+    stretch = {"width": "stretch"} if new_api else {"use_container_width": True}
     st.dataframe(
         display_df,
-        use_container_width=True,
+        **stretch,
         hide_index=hide_index,
         column_config=column_config,
         **df_kwargs,

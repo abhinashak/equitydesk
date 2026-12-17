@@ -171,3 +171,33 @@ def render_confidence_banner(level: str, reason: str = "", subject: str = "") ->
         f"</div>"
     )
     st.markdown(html, unsafe_allow_html=True)
+
+_SIGNAL_STYLE = {
+    # action: (icon, kicker, background, border, accent)
+    "ENTRY": ("🟢", "Action required · ENTRY", "linear-gradient(135deg, #14532d 0%, #166534 100%)", "#22c55e", "#86efac"),
+    "EXIT":  ("🔴", "Action required · EXIT",  "linear-gradient(135deg, #7f1d1d 0%, #991b1b 100%)", "#ef4444", "#fca5a5"),
+    "NONE":  ("➖", "Today's signals",          "linear-gradient(135deg, #1f2937 0%, #374151 100%)", "#6b7280", "#d1d5db"),
+}
+
+
+def render_signal_banner(action: str, headline: str, detail: str = "", chips: list[str] | None = None) -> None:
+    """Banner for a daily ENTRY / EXIT / NONE call. green = ENTRY, red = EXIT, grey = nothing to do.
+    `chips` are short one-line items (e.g. 'NIFTYBEES: EXIT → 0% invested'); sized to sit beside a trend banner."""
+    icon, kicker, bg, border, accent = _SIGNAL_STYLE.get(str(action).upper(), _SIGNAL_STYLE["NONE"])
+    chips_html = "".join(
+        f'<span style="display:inline-block;background:rgba(0,0,0,0.28);border:1px solid {accent}66;color:#fff;'
+        f'border-radius:9999px;padding:2px 10px;font-size:0.76rem;font-weight:600;white-space:nowrap;">'
+        f'{escape(c)}</span>' for c in (chips or [])
+    )
+    st.markdown(
+        f'<div style="background:{bg};border:2px solid {border};border-radius:12px;padding:16px 18px;'
+        f'margin-bottom:16px;min-height:150px;display:flex;align-items:center;gap:14px;">'
+        f'<span style="font-size:2rem;">{icon}</span><div>'
+        f'<div style="color:{accent};font-size:0.74rem;font-weight:700;letter-spacing:0.12em;'
+        f'text-transform:uppercase;">{escape(kicker)}</div>'
+        f'<div style="color:#fff;font-size:1.25rem;font-weight:800;margin:2px 0 4px;">{escape(headline)}</div>'
+        f'<div style="color:{accent};font-size:0.84rem;">{escape(detail)}</div>'
+        f'<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">{chips_html}</div>'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )

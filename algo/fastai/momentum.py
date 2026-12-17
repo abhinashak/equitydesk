@@ -478,8 +478,10 @@ def main():
     ap.add_argument("--end")
     ap.add_argument("--capital", type=float, default=CAPITAL)
     ap.add_argument("--no_clean", action="store_true", help="skip the price-data cleaning step")
+    ap.add_argument("--out_dir", default="outputs/fastai/latest/MOMENTUM")
     add_weight_args(ap)
     a = ap.parse_args()
+    os.makedirs(a.out_dir, exist_ok=True)
     set_weight_args(a)
 
     provider = DBWeights()
@@ -489,7 +491,7 @@ def main():
         df = df.sort_values("d")
         if not a.no_clean:
             df = nb.clean_prices(df, nb.load_reference(provider.conn, a.table),
-                                  nb.load_index(provider.conn, a.table))
+                                 nb.load_index(provider.conn, a.table))
         if a.start:
             df = df[df.d >= a.start]
         if a.end:
@@ -506,9 +508,10 @@ def main():
     print("\nREBALANCE / ENTRY / EXIT LOG")
     print(snaps.to_string(index=False) if len(snaps) else "  (none)")
     print_report(a.table, yr, tot, orders, len(book.hold), book.cash)
-    orders.to_csv("outputs/portfolio_orders.csv", index=False)
-    snaps.to_csv("outputs/portfolio_rebalances.csv", index=False)
-    yr.to_csv("outputs/portfolio_yearly.csv", index=False)
+    nb.write_signal(df.reset_index(drop=True), a.table, a.out_dir)
+    orders.to_csv(f"{a.out_dir}/portfolio_orders.csv", index=False)
+    snaps.to_csv(f"{a.out_dir}/portfolio_rebalances.csv", index=False)
+    yr.to_csv(f"{a.out_dir}/portfolio_yearly.csv", index=False)
 
 
 if __name__ == "__main__":
