@@ -65,7 +65,7 @@ def get_price_history(nse_symbols: list[str], days: int, is_benchmark: bool = Fa
         return pd.DataFrame()
     try:
         df = fetch_price_history( nse_symbols, days,
-            is_benchmark=is_benchmark, end_date=end_date, log_sql=_log_sql,)
+                                  is_benchmark=is_benchmark, end_date=end_date, log_sql=_log_sql,)
         if not df.empty:
             df["date"] = pd.to_datetime(df["date"])
         return df
@@ -194,7 +194,7 @@ def _fetch_live_holdings(errors: list) -> dict:
 
 
 def _live_price_map(force: bool = False, ttl: int = 60) -> tuple:
-    """Live prices + day change → ({SYMBOL: {last_price, close_price, day_change_pct, src}}, errors).
+    """Live prices + day change → ({SYMBOL: {last_price, close_price, day_change_pct, t1_quantity, src}}, errors).
 
     1. Kite HOLDINGS (current portfolio) — last_price, previous close and day change %
        for every holding                                                  → src "Kite holdings"
@@ -209,9 +209,12 @@ def _live_price_map(force: bool = False, ttl: int = 60) -> tuple:
     out, errors = {}, []
 
     # 1) holdings — the source of truth for day change
+    t1_by_sym = {}                                           # bought, not yet settled (all accounts)
     for hlds in _fetch_live_holdings(errors).values():
         for h in hlds:
             sym = str(h.get("tradingsymbol", "")).strip().upper()
+            if sym:
+                t1_by_sym[sym] = t1_by_sym.get(sym, 0) + int(h.get("t1_quantity") or 0)
             lp = float(h.get("last_price") or 0)
             if not sym or lp <= 0 or sym in out:
                 continue
@@ -221,6 +224,9 @@ def _live_price_map(force: bool = False, ttl: int = 60) -> tuple:
                 pct = (lp - cp) / cp * 100
             out[sym] = {"last_price": lp, "close_price": cp,
                         "day_change_pct": pct, "src": "Kite holdings"}
+
+    for _sym, _d in out.items():
+        _d["t1_quantity"] = t1_by_sym.get(_sym, 0)
 
     # 2) positions — only for symbols holdings does not have (e.g. bought today, not yet settled)
     try:
@@ -347,7 +353,7 @@ def render():
     if input_mode == "current":
         ticker_data, account_names = render_kite_portfolio()
     elif input_mode == "manual":
-        ticker_data, account_names = render_manual_feed()
+        ticker_data, account_names = render_manual_feed(_live_price_map)
     else:
         ticker_data, _upload_track = render_file_upload(_live_price_map, _analyze_tradebook)
         account_names = ["Uploaded"]
@@ -389,10 +395,14 @@ def render():
             st.success("All symbols matched ✓")
 
     # ── Build base DataFrame ──────────────────────────────────────────────────
+    _t1_live, _ = _live_price_map(ttl=60)        # {SYMBOL: {..., t1_quantity}} (cached)
     rows = []
     for sym, data in ticker_data.items():
         row = {"Symbol": sym}
-        total_qty = sum(data.get(an, 0) for an in account_names)
+        # T1 = bought but not yet settled; Total Qty = settled qty (per account) + t1_quantity
+        t1_qty = float(data.get("t1_quantity")
+                       or (_t1_live.get(str(sym).upper()) or {}).get("t1_quantity", 0) or 0)
+        total_qty = sum(data.get(an, 0) for an in account_names) + t1_qty
         for an in account_names:
             row[an] = data.get(an, 0)
 
@@ -402,6 +412,7 @@ def render():
         invested  = round(total_qty * avg_cost, 2)
         meta = ticker_meta.get(sym.upper(), {})
 
+        row["T1 Qty"]        = t1_qty
         row["Total Qty"]     = total_qty
         row["Last Price"]    = lp
         row["Close Price"]   = cp
@@ -928,7 +939,7 @@ def render():
     st.divider()
 
     _display_cols_quick = (
-            ["Inclusion", "Symbol", "Industry", "Market Cap", "Portfolio Wt%", "Total Qty"]
+            ["Inclusion", "Symbol", "Industry", "Market Cap", "Portfolio Wt%", "Total Qty", "T1 Qty"]
             + account_names
             + ["Last Price", "Curr Value", "Today's Gain", "Day Chg%", "P&L ₹", "P&L%"]
     )

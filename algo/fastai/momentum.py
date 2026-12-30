@@ -38,6 +38,7 @@ COSTS / CASH   (same as benchmark.py)
     idle cash earns 6.5 % p.a. accrued daily on calendar days.
 """
 import argparse
+import json
 import math
 import os
 import sys
@@ -186,7 +187,6 @@ class DBWeights:
             "pxo": pd.to_numeric(raw[px], errors="coerce"),
             "exec_dt": pd.to_datetime(raw["exec_dt"]) if "exec_dt" in raw.columns else pd.NaT,
         })
-        # keep every row with a price (needed to value / sell holdings); weight may be 0
         out["w"] = out.w.fillna(0.0).clip(lower=0.0)
         out = out[out.pxo > 0].drop_duplicates("symbol")
         tot = out.w.sum()
@@ -238,9 +238,6 @@ class Book:
         total = self.value(px)
         tgt_val = target_expo * total
         target = {s: int(math.floor(tgt_val * wt / p)) for s, wt, p in zip(w.symbol, w.w, w.pxo)}
-        # whole-share flooring leaves cash on the table (expensive stocks, small capital):
-        # hand the remaining exposure room back, one share at a time, to the stocks that are
-        # furthest below their target value.  Never exceeds target exposure.
         room = tgt_val - sum(target[s] * p for s, p in zip(w.symbol, w.pxo))
         wmap = dict(zip(w.symbol, w.w))
         while True:
@@ -256,7 +253,6 @@ class Book:
                 break
             target[best] += 1
             room -= px[best] * (1 + STT)
-        # held names that dropped out of the weights are sold completely
         for s in self.hold:
             target.setdefault(s, 0)
 
@@ -276,10 +272,10 @@ class Book:
             cost = q * p * STT + SELL_FEE
             self.cash += q * p - cost
             self._set(s, self.hold.get(s, 0) - q)
-            self.orders.append((t, tag, "SELL", s, q, p, cost, self.cash))
+            rem_qty = self.hold.get(s, 0)
+            self.orders.append((t, tag, "SELL", s, q, p, cost, self.cash, rem_qty))
 
-        # then BUYs.  If cash (incl. STT) is a little short, trim one share at a time from the
-        # stock that is furthest above its target value (whole orders are never dropped).
+        # then BUYs
         wmap = dict(zip(w.symbol, w.w))
         buys = dict(buys)
         need = sum(q * px[s] * (1 + STT) for s, q in buys.items())
@@ -294,7 +290,8 @@ class Book:
             cost = q * p * STT
             self.cash -= q * p + cost
             self._set(s, self.hold.get(s, 0) + q)
-            self.orders.append((t, tag, "BUY", s, q, p, cost, self.cash))
+            rem_qty = self.hold.get(s, 0)
+            self.orders.append((t, tag, "BUY", s, q, p, cost, self.cash, rem_qty))
 
         after = self.value(px)
         self.snaps.append(dict(date=t, event=tag, target_expo=target_expo, value_before=total,
@@ -306,6 +303,35 @@ class Book:
             self.hold[s] = q
         else:
             self.hold.pop(s, None)
+
+
+def latest_portfolio_summary(book, marks):
+    """Latest portfolio valuation and remaining open holdings."""
+    m = pd.Series(marks).sort_index()
+    latest_dt = m.index[-1] if len(m) else None
+    latest_value = float(m.iloc[-1]) if len(m) else float(book.cash)
+    holdings = []
+    invested_value = 0.0
+    for sym, qty in sorted(book.hold.items()):
+        if qty <= 0:
+            continue
+        last_px = float(book.last_px.get(sym, 0.0))
+        mv = float(qty * last_px)
+        invested_value += mv
+        holdings.append({
+            "symbol": sym,
+            "remaining_qty": int(qty),
+            "last_price": last_px,
+            "market_value": mv,
+        })
+    return {
+        "as_of": str(latest_dt.date()) if latest_dt is not None else None,
+        "portfolio_value": latest_value,
+        "cash": float(book.cash),
+        "invested_value": invested_value,
+        "position_count": len(holdings),
+        "holdings": holdings,
+    }
 
 
 def load_table(conn, table):
@@ -343,7 +369,6 @@ def run(df, provider, capital=CAPITAL):
     book = Book(capital)
 
     dates = [pd.Timestamp(x) for x in df.d]
-    # marks = portfolio value at the open of every trading day
     marks = {dates[0]: capital}
     next_rebal = dates[0] + pd.Timedelta(days=REBALANCE_DAYS)
     prev_date = dates[0]
@@ -351,8 +376,7 @@ def run(df, provider, capital=CAPITAL):
     def act(t, tag, target_expo):
         """Re-size / re-weight the book at t's open.  True if the book was traded."""
         if target_expo <= 0 and not book.hold:
-            return True                       # nothing wanted, nothing held: no DB call
-        # ip_w_on(t) -> decision on t-1 close, exec_dt = t, pxo = open of t
+            return True
         w = provider.get(t)
         if w.empty:
             warnings.warn(f"{t.date()}: ip_w_on returned no weights, {tag} skipped")
@@ -366,7 +390,6 @@ def run(df, provider, capital=CAPITAL):
     for i in range(1, len(dates)):
         t, sig_day = dates[i], dates[i - 1]
 
-        # cash interest on calendar days elapsed
         days = (t - prev_date).days
         if days > 0 and book.cash > 0:
             book.cash *= (1 + CASH_RATE / 365) ** days
@@ -376,12 +399,12 @@ def run(df, provider, capital=CAPITAL):
         if ev is not None or t >= next_rebal:
             tag, target_expo = ev if ev is not None else ("REBAL", float(expo.loc[sig_day]))
             if act(t, tag, target_expo):
-                # an ENTRY/EXIT (or a due rebalance) restarts the 30-day clock
                 next_rebal = t + pd.Timedelta(days=REBALANCE_DAYS)
 
         if book.hold:
             w = provider.with_held(provider.get(t), t, list(book.hold))
             px = dict(zip(w.symbol, w.pxo))
+            book.last_px.update(px)
             miss = [s for s in book.hold if s not in px]
             if miss:
                 warnings.warn(f"{t.date()}: mark uses last known price for {miss}")
@@ -389,7 +412,7 @@ def run(df, provider, capital=CAPITAL):
             px = {}
         marks[t] = book.value(px)
 
-    cols = ["date", "event", "side", "symbol", "qty", "price", "cost", "cash_after"]
+    cols = ["date", "event", "side", "symbol", "qty", "price", "cost", "cash_after", "qty_after"]
     return pd.DataFrame(book.orders, columns=cols), pd.DataFrame(book.snaps), book, marks
 
 
@@ -438,7 +461,6 @@ def yearly_report(marks, bench, capital, orders, label="NIFTYBEES"):
 
 
 def add_weight_args(ap):
-    """ip_w_on arguments (p_exec_dt is the rebalance date, supplied by the backtest itself)."""
     ap.add_argument("--p_lookback_cal_days", type=int, default=WEIGHTS_ARGS[0])
     ap.add_argument("--p_caps", nargs="+", default=WEIGHTS_ARGS[1])
     ap.add_argument("--p_top_n", type=int, default=WEIGHTS_ARGS[2])
@@ -455,7 +477,6 @@ def set_weight_args(a):
 
 
 def print_report(label, yr, tot, orders, positions, cash):
-    """Year-by-year table + overall stats (same layout as benchmark.py)."""
     print(f"\nYEAR-BY-YEAR  (Alpha = Strategy return - {label}  return, in % points)")
     print(yr.to_string(index=False))
     print("\nOVERALL  %s -> %s (%.1f yrs)" % (tot["start"].date(), tot["end"].date(), tot["yrs"]))
@@ -498,21 +519,28 @@ def main():
         if a.end:
             df = df[df.d <= a.end]
         orders, snaps, book, marks = run(df, provider, a.capital)
-        # NIFTY buy & hold marked at the (cleaned) open, not at the raw table open
         bench = pd.Series(df.o.values, index=pd.to_datetime(df.d.values)) if not a.no_clean \
             else load_benchmark(provider.conn, a.table)
     finally:
         provider.close()
 
     yr, tot = yearly_report(marks, bench, a.capital, orders, a.table)
+    latest_summary = latest_portfolio_summary(book, marks)
     pd.set_option("display.float_format", "{:,.2f}".format, "display.width", 200)
     print("\nREBALANCE / ENTRY / EXIT LOG")
     print(snaps.to_string(index=False) if len(snaps) else "  (none)")
     print_report(a.table, yr, tot, orders, len(book.hold), book.cash)
+    print(f"\nLATEST PORTFOLIO ({latest_summary['as_of']}): "
+          f"value Rs {latest_summary['portfolio_value']:,.0f} | "
+          f"invested Rs {latest_summary['invested_value']:,.0f} | "
+          f"cash Rs {latest_summary['cash']:,.0f} | "
+          f"positions {latest_summary['position_count']}")
     nb.write_signal(df.reset_index(drop=True), a.table, a.out_dir)
     orders.to_csv(f"{a.out_dir}/portfolio_orders.csv", index=False)
     snaps.to_csv(f"{a.out_dir}/portfolio_rebalances.csv", index=False)
     yr.to_csv(f"{a.out_dir}/portfolio_yearly.csv", index=False)
+    with open(f"{a.out_dir}/latest_portfolio.json", "w") as f:
+        json.dump(latest_summary, f, indent=2)
 
 
 if __name__ == "__main__":
